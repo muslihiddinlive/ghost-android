@@ -1,24 +1,37 @@
 package uz.ghost.app
 
 import android.animation.ValueAnimator
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,8 +48,16 @@ class GhostOverlayService : Service() {
 
     companion object {
         @Volatile var running = false
+        @Volatile var sleeping = false
         const val ACTION_STOP = "uz.ghost.app.STOP"
-        private const val CHANNEL = "ghost"
+        const val ACTION_SLEEP = "uz.ghost.app.SLEEP"
+        const val ACTION_WAKE = "uz.ghost.app.WAKE"
+        const val ACTION_CANCEL = "uz.ghost.app.CANCEL"
+        const val ACTION_UPDATE = "uz.ghost.app.UPDATE"
+        private const val CH = "ghost"
+        private const val CH_UPD = "ghost_update"
+        private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+        private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
     }
 
     private lateinit var wm: WindowManager
@@ -51,13 +72,23 @@ class GhostOverlayService : Service() {
     private var moveAnim: ValueAnimator? = null
     private var hideJob: Job? = null
     private var moodJob: Job? = null
+    private var taskJob: Job? = null
     private var bubbleShown = false
     private var thinking = false
+    private var lastAutoTask = 0L
     private val history = ArrayDeque<String>()
+
+    // jonli yordamchi (chat) holati
+    private var chatView: LinearLayout? = null
+    private var chatList: LinearLayout? = null
+    private var chatScroll: ScrollView? = null
+    private val chatMsgs = mutableListOf<Msg>()
+    private var chatBusy = false
+    private var eyeOn = true
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private val gw get() = dp(100)
-    private val gh get() = dp(132)
+    private val gh get() = dp(124)
     private val sw get() = resources.displayMetrics.widthPixels
     private val sh get() = resources.displayMetrics.heightPixels
 
@@ -68,6 +99,7 @@ class GhostOverlayService : Service() {
         startAsForeground()
         if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
         running = true
+        sleeping = false
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = Prefs(this)
         brain = Brain(this, prefs)
@@ -76,17 +108,26 @@ class GhostOverlayService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (!running) return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+            ACTION_SLEEP -> goToSleep()
+            ACTION_WAKE -> wakeUp()
+            ACTION_CANCEL -> cancelTask()
+            ACTION_UPDATE -> doUpdate()
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
         running = false
+        sleeping = false
         scope.cancel()
         moveAnim?.cancel()
         if (::wm.isInitialized) {
             runCatching { wm.removeView(ghost) }
             runCatching { if (bubbleShown) wm.removeView(bubble) }
+            chatView?.let { v -> runCatching { wm.removeView(v) } }
         }
         super.onDestroy()
     }
@@ -94,30 +135,30 @@ class GhostOverlayService : Service() {
     // ---------- Foreground bildirishnoma ----------
     private fun startAsForeground() {
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "Ghost", NotificationManager.IMPORTANCE_LOW)
-        )
-        val stop = PendingIntent.getService(
-            this, 0,
-            Intent(this, GhostOverlayService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        val n: Notification = NotificationCompat.Builder(this, CHANNEL)
+        nm.createNotificationChannel(NotificationChannel(CH, "Ghost", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(CH_UPD, "Yangilanishlar", NotificationManager.IMPORTANCE_DEFAULT))
+        val n: Notification = NotificationCompat.Builder(this, CH)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("Ghost ishlayapti")
             .setContentText("Arvoh ekranda yuribdi")
             .setOngoing(true)
-            .addAction(0, "To'xtatish", stop)
+            .addAction(0, "Vazifani to'xtat", servicePi(ACTION_CANCEL))
+            .addAction(0, "O'chirish", servicePi(ACTION_STOP))
             .build()
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, n)
     }
 
+    private fun servicePi(action: String): PendingIntent = PendingIntent.getService(
+        this, action.hashCode(),
+        Intent(this, GhostOverlayService::class.java).setAction(action),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
     // ---------- Oynalar ----------
     private fun overlayParams(touchable: Boolean) = WindowManager.LayoutParams(
-        WindowManager.LayoutParams.WRAP_CONTENT,
-        WindowManager.LayoutParams.WRAP_CONTENT,
+        WRAP, WRAP,
         WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -155,7 +196,7 @@ class GhostOverlayService : Service() {
                     if (abs(e.rawX - downX) > dp(8) || abs(e.rawY - downY) > dp(8)) moved = true
                     if (moved) setPos((e.rawX + dx).toInt(), (e.rawY + dy).toInt())
                 }
-                MotionEvent.ACTION_UP -> if (!moved) scope.launch { think() }
+                MotionEvent.ACTION_UP -> if (!moved) onGhostTap()
             }
             true
         }
@@ -179,7 +220,16 @@ class GhostOverlayService : Service() {
         runCatching { wm.updateViewLayout(bubble, blp) }
     }
 
+    private fun hideBubble() {
+        hideJob?.cancel()
+        if (bubbleShown) {
+            runCatching { wm.removeView(bubble) }
+            bubbleShown = false
+        }
+    }
+
     private fun say(text: String, ms: Long = 7000) {
+        if (chatView != null) return
         bubble.text = text
         if (!bubbleShown) {
             blp.x = 0; blp.y = 0
@@ -222,52 +272,97 @@ class GhostOverlayService : Service() {
         moodJob = scope.launch { delay(ms); ghost.mood = GhostView.Mood.IDLE }
     }
 
-    private fun apply(d: Decision) {
-        say(d.thought)
+    private fun goToSleep() {
+        sleeping = true
+        cancelTask()
+        moodJob?.cancel()
+        ghost.mood = GhostView.Mood.SLEEP
+        say("Uxlayapman... zzz", 3000)
+    }
+
+    private fun wakeUp() {
+        sleeping = false
+        moodJob?.cancel()
+        ghost.mood = GhostView.Mood.IDLE
+        say("Uyg'ondim! Nima qilamiz?", 4000)
+    }
+
+    private fun onGhostTap() {
+        when {
+            sleeping -> wakeUp()
+            taskJob?.isActive == true -> cancelTask()
+            chatView != null -> closeChat()
+            else -> openChat()
+        }
+    }
+
+    // ---------- AI qarorlari ----------
+    private fun perform(d: Decision) {
         when (d.action) {
-            "sleep" -> setMood(GhostView.Mood.SLEEP, 25_000)
-            "dance" -> setMood(GhostView.Mood.DANCE, 7_000)
-            "peek" -> moveTo(
-                if (Random.nextBoolean()) -gw / 3 else sw - gw * 2 / 3,
-                Random.nextInt(dp(120), maxOf(dp(121), sh - gh - dp(160)))
-            )
-            "open_app" -> openApp(d.arg)
-            else -> wander()
-        }
-    }
-
-    private fun openApp(name: String) {
-        if (name.isBlank()) return
-        val hit = brain.launchableApps()
-            .firstOrNull { it.first.equals(name, true) }
-            ?: brain.launchableApps().firstOrNull { it.first.contains(name, true) }
-            ?: return
-        scope.launch {
-            delay(2500) // foydalanuvchi pufakchani o'qib ulgursin
-            packageManager.getLaunchIntentForPackage(hit.second)?.let {
-                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { startActivity(it) }
+            "sleep" -> { say(d.thought); setMood(GhostView.Mood.SLEEP, 25_000) }
+            "dance" -> { say(d.thought); setMood(GhostView.Mood.DANCE, 7_000) }
+            "peek" -> {
+                say(d.thought)
+                moveTo(
+                    if (Random.nextBoolean()) -gw / 3 else sw - gw * 2 / 3,
+                    Random.nextInt(dp(120), maxOf(dp(121), sh - gh - dp(160)))
+                )
             }
+            "task" -> {
+                say(d.thought)
+                val allowed = prefs.autoTasks && unlocked() &&
+                    System.currentTimeMillis() - lastAutoTask > 12 * 60_000L && d.arg.isNotBlank()
+                if (allowed) {
+                    lastAutoTask = System.currentTimeMillis()
+                    scope.launch { delay(2500); startTask(d.arg) }
+                } else wander()
+            }
+            else -> { say(d.thought); wander() }
         }
     }
 
-    // ---------- Miya sikli ----------
+    private fun screenOn() = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
+    private fun unlocked() = !(getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+
     private fun startLoops() {
         // Arzon, AI'siz "jonli" yurish
         scope.launch {
             while (isActive) {
                 delay(Random.nextLong(7000, 15000))
-                if (ghost.mood == GhostView.Mood.IDLE && moveAnim?.isRunning != true) wander()
+                if (!sleeping && ghost.mood == GhostView.Mood.IDLE && moveAnim?.isRunning != true &&
+                    taskJob?.isActive != true && chatView == null) wander()
             }
         }
         // AI qarorlari
         scope.launch {
             delay(2500)
             while (isActive) {
-                think()
+                if (!sleeping && taskJob?.isActive != true && chatView == null && screenOn()) {
+                    if (!maybeFirstMission()) think()
+                }
                 delay(prefs.interval.coerceAtLeast(10) * 1000L)
             }
         }
+        // Yangilanishlarni tekshirish
+        scope.launch {
+            delay(20_000)
+            while (isActive) {
+                checkUpdate()
+                delay(6 * 3600_000L)
+            }
+        }
+    }
+
+    /** Ilk ishga tushish: AI ilovalardan biriga kirib, ensasini qotirish. true = bu safar think() kerak emas. */
+    private fun maybeFirstMission(): Boolean {
+        if (prefs.firstRunDone || prefs.apiKey.isBlank()) return false
+        if (GhostAccessibilityService.inst == null) {
+            say("Menga ko'z kerak: ilovada 'Maxsus imkoniyatlar'ni yoqing. Keyin AI ilovalarning ensasini qotiraman!", 9000)
+            return true
+        }
+        prefs.firstRunDone = true
+        startTask(brain.firstMissionGoal(), 18)
+        return true
     }
 
     private suspend fun think() {
@@ -281,11 +376,250 @@ class GhostOverlayService : Service() {
             val d = brain.decide(history)
             history.addLast(d.thought)
             if (history.size > 12) history.removeFirst()
-            apply(d)
+            perform(d)
         } catch (e: Exception) {
             say("Miyam ishlamadi: ${e.message?.take(70)}", 6000)
         } finally {
             thinking = false
+        }
+    }
+
+    // ---------- Vazifalar (agent) ----------
+    private fun startTask(goal: String, steps: Int = 14) {
+        if (taskJob?.isActive == true) { say("Hozir boshqa ish bilan bandman", 3000); return }
+        closeChat()
+        moveTo(sw - gw, dp(48))
+        taskJob = scope.launch {
+            say("Boshladim: " + goal.take(70), 4000)
+            val result = try {
+                Agent(applicationContext, prefs, { t -> say(t, 5000) }, { screenshotClean() }).run(goal, steps)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "Xato: " + e.message?.take(80)
+            }
+            say(result, 10000)
+            chatMsgs.add(Msg("assistant", "[Vazifa natijasi] $result"))
+        }
+    }
+
+    private fun cancelTask() {
+        if (taskJob?.isActive == true) {
+            taskJob?.cancel()
+            say("To'xtatdim", 3000)
+        }
+    }
+
+    /** Arvoh va oynalarini yashirib, toza skrinshot oladi. */
+    private suspend fun screenshotClean(): String? {
+        val acc = GhostAccessibilityService.inst ?: return null
+        val views: List<View> = listOfNotNull<View>(ghost, if (bubbleShown) bubble else null, chatView)
+        views.forEach { it.visibility = View.INVISIBLE }
+        delay(250)
+        try {
+            return acc.screenshotB64()
+        } finally {
+            views.forEach { it.visibility = View.VISIBLE }
+        }
+    }
+
+    // ---------- Jonli yordamchi (chat) ----------
+    private fun addMsg(text: String, user: Boolean): TextView {
+        val tv = TextView(this)
+        tv.text = text
+        tv.setTextColor(Color.WHITE)
+        tv.textSize = 14f
+        tv.setPadding(dp(10), dp(6), dp(10), dp(6))
+        tv.background = GradientDrawable().apply {
+            setColor(if (user) 0xFF3B4A8C.toInt() else 0xFF2A2E45.toInt())
+            cornerRadius = dp(12).toFloat()
+        }
+        val params = LinearLayout.LayoutParams(WRAP, WRAP)
+        params.topMargin = dp(4)
+        params.gravity = if (user) Gravity.END else Gravity.START
+        chatList?.addView(tv, params)
+        chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+        return tv
+    }
+
+    private fun openChat() {
+        if (chatView != null) return
+        hideBubble()
+
+        val panel = LinearLayout(this)
+        panel.orientation = LinearLayout.VERTICAL
+        panel.setPadding(dp(10), dp(8), dp(10), dp(8))
+        panel.background = GradientDrawable().apply {
+            setColor(0xF01A1D2E.toInt())
+            cornerRadius = dp(18).toFloat()
+        }
+
+        val head = LinearLayout(this)
+        head.orientation = LinearLayout.HORIZONTAL
+        head.gravity = Gravity.CENTER_VERTICAL
+        val title = TextView(this)
+        title.text = "Ghost"
+        title.setTextColor(Color.WHITE)
+        title.textSize = 15f
+        title.setTypeface(title.typeface, Typeface.BOLD)
+        head.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val close = TextView(this)
+        close.text = "✕"
+        close.setTextColor(Color.WHITE)
+        close.textSize = 18f
+        close.setPadding(dp(12), dp(4), dp(4), dp(4))
+        close.setOnClickListener { closeChat() }
+        head.addView(close)
+        panel.addView(head)
+
+        val list = LinearLayout(this)
+        list.orientation = LinearLayout.VERTICAL
+        val scroll = ScrollView(this)
+        scroll.addView(list)
+        panel.addView(scroll, LinearLayout.LayoutParams(MATCH, dp(200)))
+        chatList = list
+        chatScroll = scroll
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        val eye = TextView(this)
+        eye.text = "👁"
+        eye.textSize = 20f
+        eye.setPadding(dp(4), dp(6), dp(10), dp(6))
+        eye.alpha = if (eyeOn) 1f else 0.35f
+        eye.setOnClickListener {
+            eyeOn = !eyeOn
+            eye.alpha = if (eyeOn) 1f else 0.35f
+        }
+        row.addView(eye)
+        val input = EditText(this)
+        input.hint = "Arvohga yozing..."
+        input.setHintTextColor(0x99FFFFFF.toInt())
+        input.setTextColor(Color.WHITE)
+        input.textSize = 15f
+        input.maxLines = 4
+        input.setBackgroundColor(0x22FFFFFF)
+        input.setPadding(dp(10), dp(8), dp(10), dp(8))
+        row.addView(input, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val send = TextView(this)
+        send.text = "➤"
+        send.textSize = 22f
+        send.setTextColor(0xFF8FB0FF.toInt())
+        send.setPadding(dp(12), dp(6), dp(6), dp(6))
+        row.addView(send)
+        panel.addView(row)
+
+        fun doSend() {
+            val t = input.text.toString().trim()
+            if (t.isNotEmpty()) {
+                input.setText("")
+                sendChat(t)
+            }
+        }
+        send.setOnClickListener { doSend() }
+        input.setOnKeyListener { _, code, ev ->
+            if (code == KeyEvent.KEYCODE_BACK && ev.action == KeyEvent.ACTION_UP) {
+                closeChat()
+                true
+            } else false
+        }
+
+        val cp = WindowManager.LayoutParams(
+            sw - dp(16), WRAP,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        cp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        cp.y = dp(8)
+        cp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+        wm.addView(panel, cp)
+        chatView = panel
+
+        if (chatMsgs.isEmpty()) addMsg("Salom! Men Ghost. Savol bering yoki \"Chrome'da ob-havoni qidir\" kabi buyruq yozing.", false)
+        else chatMsgs.takeLast(6).forEach { addMsg(it.text, it.role == "user") }
+
+        input.requestFocus()
+        input.postDelayed({
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }, 250)
+    }
+
+    private fun closeChat() {
+        chatView?.let { v -> runCatching { wm.removeView(v) } }
+        chatView = null
+        chatList = null
+        chatScroll = null
+    }
+
+    private fun sendChat(text: String) {
+        if (chatBusy) return
+        chatBusy = true
+        addMsg(text, true)
+        chatMsgs.add(Msg("user", text))
+        scope.launch {
+            val tv = addMsg("...", false)
+            try {
+                if (prefs.apiKey.isBlank()) throw IllegalStateException("API kalit kiritilmagan")
+                val acc = GhostAccessibilityService.inst
+                val screen = acc?.dumpScreen(3000)
+                val shot = if (eyeOn && acc != null) screenshotClean() else null
+                val r = brain.chat(chatMsgs.takeLast(12), screen, shot)
+                tv.text = r.reply
+                chatMsgs.add(Msg("assistant", r.reply))
+                if (r.task.isNotBlank()) startTask(r.task)
+            } catch (e: Exception) {
+                tv.text = "Xato: " + e.message?.take(100)
+            } finally {
+                chatBusy = false
+            }
+        }
+    }
+
+    // ---------- Yangilanishlar ----------
+    private suspend fun checkUpdate() {
+        try {
+            val u = Updater.latest() ?: return
+            if (u.build > Updater.currentBuild(this) && prefs.lastNotifiedBuild < u.build) {
+                prefs.lastNotifiedBuild = u.build
+                val n = NotificationCompat.Builder(this, CH_UPD)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Ghost yangilanishi bor")
+                    .setContentText("Yangi versiya (build ${u.build}). Yangilash uchun bosing.")
+                    .setAutoCancel(true)
+                    .setContentIntent(servicePi(ACTION_UPDATE))
+                    .addAction(0, "Yangilash", servicePi(ACTION_UPDATE))
+                    .build()
+                (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(2, n)
+                say("Yangilanish chiqdi (build ${u.build})! Bildirishnomadan yangilang.", 10000)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun doUpdate() {
+        scope.launch {
+            try {
+                val u = Updater.latest()
+                if (u == null) { say("Yangilanish topilmadi"); return@launch }
+                if (u.build <= Updater.currentBuild(applicationContext)) {
+                    say("Eng yangi versiya o'rnatilgan"); return@launch
+                }
+                if (!Updater.canInstall(applicationContext)) {
+                    say("Avval 'noma'lum ilovalarni o'rnatish' ruxsatini bering", 9000)
+                    startActivity(Updater.unknownSourcesIntent(applicationContext))
+                    return@launch
+                }
+                say("Yangilanishni yuklayapman...", 20000)
+                val f = Updater.download(applicationContext, u)
+                say("Tayyor! O'rnatish oynasida 'Yangilash'ni bosing", 8000)
+                Updater.install(applicationContext, f)
+            } catch (e: Exception) {
+                say("Yangilab bo'lmadi: " + e.message?.take(60))
+            }
         }
     }
 }

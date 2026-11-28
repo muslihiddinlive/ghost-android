@@ -1,6 +1,7 @@
 package uz.ghost.app
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -8,39 +9,55 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/** role: "user" yoki "assistant". imageB64: JPEG base64 (ixtiyoriy). */
+data class Msg(val role: String, val text: String, val imageB64: String? = null)
+
 object Http {
-    private val client = OkHttpClient.Builder().callTimeout(40, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().callTimeout(60, TimeUnit.SECONDS).build()
+    private val dl = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
     private val JSON = "application/json".toMediaType()
 
-    private fun run(rb: Request.Builder, headers: Map<String, String>): String {
+    private fun exec(rb: Request.Builder, headers: Map<String, String>): String {
         headers.forEach { (k, v) -> rb.header(k, v) }
         client.newCall(rb.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}: ${text.take(140)}")
+            if (!r.isSuccessful) throw IOException("HTTP ${r.code}: ${text.take(160)}")
             return text
         }
     }
 
     suspend fun post(url: String, headers: Map<String, String>, body: String): String =
         withContext(Dispatchers.IO) {
-            run(Request.Builder().url(url).post(body.toRequestBody(JSON)), headers)
+            exec(Request.Builder().url(url).post(body.toRequestBody(JSON)), headers)
         }
 
     suspend fun get(url: String, headers: Map<String, String>): String =
         withContext(Dispatchers.IO) {
-            run(Request.Builder().url(url).get(), headers)
+            exec(Request.Builder().url(url).get(), headers)
         }
+
+    suspend fun download(url: String, dest: File) {
+        withContext(Dispatchers.IO) {
+            dl.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                dest.parentFile?.mkdirs()
+                r.body!!.byteStream().use { input ->
+                    dest.outputStream().use { out -> input.copyTo(out) }
+                }
+            }
+        }
+    }
 }
 
 interface LlmProvider {
-    suspend fun chat(system: String, user: String): String
-    /** Provayderdagi hozirgi modellar ro'yxati. */
+    suspend fun chat(system: String, msgs: List<Msg>): String
     suspend fun listModels(): List<String>
-    /** Ro'yxatdan suhbat uchun eng mos modelni tanlaydi. */
     fun pickModel(ids: List<String>): String?
+    fun pickVisionModel(ids: List<String>): String?
 }
 
 /** Groq va har qanday OpenAI-compatible API uchun. */
@@ -52,13 +69,26 @@ class OpenAiCompatProvider(
 
     private val auth get() = mapOf("Authorization" to "Bearer $key")
 
-    override suspend fun chat(system: String, user: String): String {
+    override suspend fun chat(system: String, msgs: List<Msg>): String {
+        val arr = JSONArray().put(JSONObject().put("role", "system").put("content", system))
+        for (m in msgs) {
+            val o = JSONObject().put("role", m.role)
+            if (m.imageB64 != null) {
+                val content = JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", m.text))
+                    .put(JSONObject().put("type", "image_url").put("image_url",
+                        JSONObject().put("url", "data:image/jpeg;base64," + m.imageB64)))
+                o.put("content", content)
+            } else {
+                o.put("content", m.text)
+            }
+            arr.put(o)
+        }
         val body = JSONObject()
             .put("model", model)
-            .put("temperature", 0.9)
-            .put("messages", JSONArray()
-                .put(JSONObject().put("role", "system").put("content", system))
-                .put(JSONObject().put("role", "user").put("content", user)))
+            .put("temperature", 0.8)
+            .put("max_tokens", 700)
+            .put("messages", arr)
             .toString()
         val res = Http.post("$baseUrl/chat/completions", auth, body)
         return JSONObject(res).getJSONArray("choices").getJSONObject(0)
@@ -70,18 +100,26 @@ class OpenAiCompatProvider(
         return (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
     }
 
+    private val notChat = listOf(
+        "whisper", "guard", "tts", "orpheus", "embed", "compound",
+        "safeguard", "playai", "transcribe"
+    )
+
     override fun pickModel(ids: List<String>): String? {
-        val bad = listOf(
-            "whisper", "guard", "tts", "orpheus", "embed", "compound",
-            "safeguard", "playai", "transcribe", "image", "vision"
-        )
-        val ok = ids.filter { id -> bad.none { id.contains(it, true) } }
+        val ok = ids.filter { id -> notChat.none { id.contains(it, true) } && !id.contains("vision", true) }
         val want = listOf(
             "llama-3.3-70b", "gpt-oss-120b", "llama-4-maverick", "gpt-oss-20b",
             "kimi", "qwen", "llama-3.1-8b", "llama"
         )
         for (w in want) ok.firstOrNull { it.contains(w, true) }?.let { return it }
         return ok.firstOrNull()
+    }
+
+    override fun pickVisionModel(ids: List<String>): String? {
+        val ok = ids.filter { id -> notChat.none { id.contains(it, true) } }
+        val want = listOf("llama-4-scout", "llama-4-maverick", "qwen3.6", "-vl", "vision")
+        for (w in want) ok.firstOrNull { it.contains(w, true) }?.let { return it }
+        return null
     }
 }
 
@@ -90,16 +128,23 @@ class GeminiProvider(private val key: String, private val model: String) : LlmPr
     private val auth get() = mapOf("x-goog-api-key" to key)
     private val root = "https://generativelanguage.googleapis.com/v1beta"
 
-    override suspend fun chat(system: String, user: String): String {
+    override suspend fun chat(system: String, msgs: List<Msg>): String {
+        val contents = JSONArray()
+        for (m in msgs) {
+            val parts = JSONArray().put(JSONObject().put("text", m.text))
+            if (m.imageB64 != null) {
+                parts.put(JSONObject().put("inline_data",
+                    JSONObject().put("mime_type", "image/jpeg").put("data", m.imageB64)))
+            }
+            contents.put(JSONObject()
+                .put("role", if (m.role == "assistant") "model" else "user")
+                .put("parts", parts))
+        }
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts",
                 JSONArray().put(JSONObject().put("text", system))))
-            .put("contents", JSONArray().put(JSONObject()
-                .put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", user)))))
-            .put("generationConfig", JSONObject()
-                .put("temperature", 0.9)
-                .put("responseMimeType", "application/json"))
+            .put("contents", contents)
+            .put("generationConfig", JSONObject().put("temperature", 0.8))
             .toString()
         val res = Http.post("$root/models/$model:generateContent", auth, body)
         return JSONObject(res).getJSONArray("candidates").getJSONObject(0)
@@ -123,16 +168,52 @@ class GeminiProvider(private val key: String, private val model: String) : LlmPr
         val ok = ids.filter { id -> bad.none { id.contains(it, true) } }
         val stable = ok.filter { !it.contains("preview") && !it.contains("exp") }
         for (pool in listOf(stable, ok)) {
-            pool.filter { it.contains("flash") && !it.contains("lite") }
-                .maxOrNull()?.let { return it }
+            pool.filter { it.contains("flash") && !it.contains("lite") }.maxOrNull()?.let { return it }
             pool.filter { it.contains("flash") }.maxOrNull()?.let { return it }
         }
         return ok.firstOrNull()
     }
+
+    override fun pickVisionModel(ids: List<String>): String? = pickModel(ids)
 }
 
-fun createProvider(p: Prefs): LlmProvider = when (p.provider) {
-    "gemini" -> GeminiProvider(p.apiKey, p.effectiveModel())
-    "custom" -> OpenAiCompatProvider(p.baseUrl, p.apiKey, p.effectiveModel())
-    else -> OpenAiCompatProvider("https://api.groq.com/openai/v1", p.apiKey, p.effectiveModel())
+fun createProvider(p: Prefs, vision: Boolean = false): LlmProvider {
+    val model = if (vision) p.effectiveVisionModel() else p.effectiveModel()
+    return when (p.provider) {
+        "gemini" -> GeminiProvider(p.apiKey, model)
+        "custom" -> OpenAiCompatProvider(p.baseUrl, p.apiKey, model)
+        else -> OpenAiCompatProvider("https://api.groq.com/openai/v1", p.apiKey, model)
+    }
+}
+
+/** Hamma AI chaqiruvlari shu yerdan o'tadi: model topilmasa o'zi tuzatadi, 429 bo'lsa kutib qayta uriniladi. */
+object Ai {
+    suspend fun chat(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean = false): String {
+        var provider = createProvider(prefs, vision)
+        var rateRetried = false
+        var modelFixed = false
+        while (true) {
+            try {
+                return provider.chat(system, msgs)
+            } catch (e: IOException) {
+                val m = e.message.orEmpty()
+                if (m.contains("HTTP 429") && !rateRetried) {
+                    rateRetried = true
+                    delay(6000)
+                    continue
+                }
+                val modelProblem = m.contains("HTTP 404") ||
+                    m.contains("decommissioned", true) ||
+                    m.contains("model_not_found", true) ||
+                    m.contains("does not exist", true)
+                if (!modelProblem || modelFixed) throw e
+                modelFixed = true
+                val ids = provider.listModels()
+                val best = (if (vision) provider.pickVisionModel(ids) else provider.pickModel(ids))
+                    ?: throw IOException("Mos model topilmadi. Sozlamalarda modelni qo'lda yozing.")
+                if (vision) prefs.visionModel = best else prefs.model = best
+                provider = createProvider(prefs, vision)
+            }
+        }
+    }
 }

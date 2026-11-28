@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val ghostKs = file("ghost.jks")
+
 android {
     namespace = "uz.ghost.app"
     compileSdk = 34
@@ -10,10 +12,26 @@ android {
         applicationId = "uz.ghost.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = (project.findProperty("buildNumber") as String?)?.toIntOrNull() ?: 1
+        versionName = "1.0"
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    signingConfigs {
+        if (ghostKs.exists()) {
+            create("ghost") {
+                storeFile = ghostKs
+                storeType = "pkcs12"
+                storePassword = "ghostpass123"
+                keyAlias = "ghost"
+                keyPassword = "ghostpass123"
+            }
+        }
+    }
+    buildTypes {
+        getByName("debug") {
+            if (ghostKs.exists()) signingConfig = signingConfigs.getByName("ghost")
+        }
+        release { isMinifyEnabled = false }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

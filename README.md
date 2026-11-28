@@ -1,11 +1,20 @@
 # Ghost (Android)
 
-Telefon ekranida suzib yuradigan, o'zi o'ylab harakat qiladigan AI arvoh.
-Groq / Gemini / istalgan OpenAI-compatible API bilan ishlaydi. O'zbekcha do'ppi kiygan.
+Telefon ekranida suzib yuradigan, o'zi o'ylab harakat qiladigan va jonli yordamchi bo'la oladigan AI arvoh.
+Groq / Gemini / istalgan OpenAI-compatible API bilan ishlaydi.
 
 ## O'rnatish
-1. Releases bo'limidan oxirgi `app-debug.apk` ni yuklab oling va o'rnating.
-2. Ilovada provayder va API kalitni kiriting, saqlang.
-3. "Ekran ustida ko'rsatish" ruxsatini bering, "Arvohni uyg'otish" ni bosing.
+https://github.com/muslihiddinlive/ghost-android/releases/latest/download/ghost-debug.apk
 
-Kalitlar: Groq https://console.groq.com | Gemini https://aistudio.google.com
+1. APK ni o'rnating, ilovada provayder va API kalitni kiriting, saqlang.
+2. Ruxsatlar: ekran ustida ko'rsatish, maxsus imkoniyatlar (ko'z va qo'l), bildirishnoma, yangilanishlarni o'rnatish.
+3. "Uyg'otish" ni bosing.
+
+## Imkoniyatlar
+- Arvohga teging: yozish oynasi ochiladi (klaviatura bilan). Ko'z tugmasi: ekranni (matn + skrinshot) ko'rsatadi.
+- Buyruq bering: "Chrome'da ob-havoni qidir", "ChatGPT ga kirib roast qil" va h.k. Agent o'zi bajaradi.
+- Ilk ishga tushganda AI ilovalardan biriga kirib ensasini qotiradi.
+- Yangilanishlar GitHub Releases orqali: bildirishnoma keladi, ilova o'zi yuklab, o'rnatish oynasini ochadi.
+- Uyg'otish / Uxlatish / O'chirish tugmalari.
+
+Rasm ko'radigan modellar: Groq `meta-llama/llama-4-scout-17b-16e-instruct`, Gemini flash modellari.

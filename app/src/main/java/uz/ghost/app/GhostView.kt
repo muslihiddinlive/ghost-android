@@ -13,8 +13,8 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Burchakli (low-poly) arvoh, boshida Chust do'ppisi.
- * Hamma koordinatalar 166x218 "dizayn" fazosida, canvas.scale bilan moslanadi.
+ * Burchakli (low-poly) arvoh. Koordinatalar 166x206 "dizayn" fazosida,
+ * canvas.scale bilan ekranga moslanadi.
  */
 class GhostView(context: Context) : View(context) {
 
@@ -34,10 +34,6 @@ class GhostView(context: Context) : View(context) {
     private val pShadow = fill(0xFF555A6B)
     private val pEye = fill(0xFF05060A)
     private val pEyeLine = stroke(0xFF05060A, 3.2f)
-    private val pFront = fill(0xFF171A22)
-    private val pSide = fill(0xFF0E1015)
-    private val pWhite = fill(0xFFF5F5FA)
-    private val pPipe = stroke(0xFFF5F5FA, 1.5f)
     private val pZ = fill(0xFFB8C7FF).apply { textSize = 18f; isFakeBoldText = true }
     private val path = Path()
 
@@ -52,7 +48,7 @@ class GhostView(context: Context) : View(context) {
     override fun onDetachedFromWindow() { anim.cancel(); super.onDetachedFromWindow() }
 
     override fun onMeasure(w: Int, h: Int) =
-        setMeasuredDimension((100 * d).toInt(), (132 * d).toInt())
+        setMeasuredDimension((100 * d).toInt(), (124 * d).toInt())
 
     private fun poly(vararg p: Float): Path {
         path.reset()
@@ -63,27 +59,15 @@ class GhostView(context: Context) : View(context) {
         return path
     }
 
-    private fun almond(c: Canvas, cx: Float, cy: Float, k: Float, hh: Float, rot: Float, p: Paint) {
-        c.save()
-        c.rotate(rot, cx, cy)
-        path.reset()
-        path.moveTo(cx, cy - hh)
-        path.quadTo(cx + k, cy, cx, cy + hh)
-        path.quadTo(cx - k, cy, cx, cy - hh)
-        path.close()
-        c.drawPath(path, p)
-        c.restore()
-    }
-
     override fun onDraw(c: Canvas) {
-        val s = min(width / 166f, height / 218f)
+        val s = min(width / 166f, height / 206f)
         val ox = (width - 166f * s) / 2f
-        val oy = (height - 218f * s) / 2f
+        val oy = (height - 206f * s) / 2f
 
         c.save()
         c.translate(ox, oy)
         c.scale(s, s)
-        c.translate(-100f, -44f)
+        c.translate(-100f, -56f)
 
         val dance = mood == Mood.DANCE
         val bob = if (dance) -abs(sin(t * 3)) * 9f else sin(t) * 4f
@@ -110,8 +94,8 @@ class GhostView(context: Context) : View(context) {
             c.drawLine(143f, 150f, 183f, 161f, pEyeLine)
             c.drawLine(238f, 150f, 199f, 161f, pEyeLine)
             val ph = t / (2 * PI).toFloat()
-            c.drawText("z", 244f, 82f - ph * 16f, pZ)
-            c.drawText("Z", 252f, 64f - ph * 12f, pZ)
+            c.drawText("z", 236f, 78f - ph * 14f, pZ)
+            c.drawText("Z", 247f, 68f - ph * 10f, pZ)
         } else {
             val blink = if (sin(t * 5) > 0.985f) 0.15f else 1f
             c.save(); c.scale(1f, blink, 0f, 153f)
@@ -119,34 +103,6 @@ class GhostView(context: Context) : View(context) {
             c.drawPath(poly(239f, 134f, 198f, 155f, 202f, 171f, 238f, 155f), pEye)
             c.restore()
         }
-
-        // Chust do'ppisi
-        val dy = if (dance) sin(t * 6) * 1.5f else 0f
-        c.save(); c.translate(0f, dy)
-        c.drawPath(poly(162f, 48f, 174f, 48f, 162f, 94f, 148f, 94f), pSide)
-        c.drawPath(poly(210f, 48f, 222f, 48f, 236f, 94f, 222f, 94f), pSide)
-        c.drawPath(poly(174f, 48f, 210f, 48f, 222f, 94f, 162f, 94f), pFront)
-        c.drawPath(poly(164f, 86f, 220f, 86f, 222f, 94f, 162f, 94f), pSide)
-
-        path.reset()
-        path.moveTo(148f, 94f); path.lineTo(162f, 48f); path.lineTo(222f, 48f)
-        path.lineTo(236f, 94f); path.lineTo(148f, 94f)
-        c.drawPath(path, pPipe)
-        c.drawLine(174f, 48f, 162f, 94f, pPipe)
-        c.drawLine(210f, 48f, 222f, 94f, pPipe)
-        c.drawLine(164f, 86f, 220f, 86f, pPipe)
-
-        // bodom naqshlar
-        almond(c, 192f, 67f, 14f, 14f, 0f, pWhite)
-        almond(c, 192f, 67f, 7f, 8f, 0f, pFront)
-        c.drawCircle(192f, 67f, 1.6f, pWhite)
-        almond(c, 177f, 72f, 5f, 7f, -22f, pWhite)
-        almond(c, 207f, 72f, 5f, 7f, 22f, pWhite)
-        almond(c, 162f, 70f, 3.5f, 7f, -8f, pWhite)
-        almond(c, 222f, 70f, 3.5f, 7f, 8f, pWhite)
-        var x = 168f
-        while (x <= 216f) { c.drawCircle(x, 90.2f, 1.5f, pWhite); x += 8f }
-        c.restore()
 
         c.restore()
     }

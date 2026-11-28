@@ -13,26 +13,49 @@ class Prefs(ctx: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
+    private fun str(k: String, d: String = ""): String = sp.getString(k, d) ?: d
+    private fun put(k: String, v: String) = sp.edit().putString(k, v).apply()
+
     var provider: String   // groq | gemini | custom
-        get() = sp.getString("provider", "groq")!!
-        set(v) = sp.edit().putString("provider", v).apply()
+        get() = str("provider", "groq")
+        set(v) = put("provider", v)
     var apiKey: String
-        get() = sp.getString("apiKey", "")!!
-        set(v) = sp.edit().putString("apiKey", v.trim()).apply()
+        get() = str("apiKey")
+        set(v) = put("apiKey", v.trim())
     var model: String
-        get() = sp.getString("model", "")!!
-        set(v) = sp.edit().putString("model", v.trim()).apply()
+        get() = str("model")
+        set(v) = put("model", v.trim())
+    var visionModel: String
+        get() = str("visionModel")
+        set(v) = put("visionModel", v.trim())
     var baseUrl: String    // faqat custom (OpenAI-compatible) uchun
-        get() = sp.getString("baseUrl", "")!!
-        set(v) = sp.edit().putString("baseUrl", v.trim().trimEnd('/')).apply()
+        get() = str("baseUrl")
+        set(v) = put("baseUrl", v.trim().trimEnd('/'))
     var interval: Int      // soniya
         get() = sp.getInt("interval", 40)
         set(v) = sp.edit().putInt("interval", v).apply()
+    var firstRunDone: Boolean
+        get() = sp.getBoolean("firstRunDone", false)
+        set(v) = sp.edit().putBoolean("firstRunDone", v).apply()
+    var autoTasks: Boolean
+        get() = sp.getBoolean("autoTasks", true)
+        set(v) = sp.edit().putBoolean("autoTasks", v).apply()
+    var lastNotifiedBuild: Int
+        get() = sp.getInt("lastNotifiedBuild", 0)
+        set(v) = sp.edit().putInt("lastNotifiedBuild", v).apply()
 
     fun effectiveModel(): String = model.ifBlank {
         when (provider) {
             "gemini" -> "gemini-2.5-flash"
             else -> "llama-3.3-70b-versatile"
+        }
+    }
+
+    /** Rasm ko'ra oladigan model. Gemini'ning flash modellari rasm ko'radi. */
+    fun effectiveVisionModel(): String = visionModel.ifBlank {
+        when (provider) {
+            "groq" -> "meta-llama/llama-4-scout-17b-16e-instruct"
+            else -> effectiveModel()
         }
     }
 }
