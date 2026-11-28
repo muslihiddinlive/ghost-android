@@ -3,6 +3,7 @@ package uz.ghost.app
 import android.content.Context
 import android.content.Intent
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,8 +37,26 @@ Takrorlama: oldingi fikrlaringdan farqli bo'lsin. JSONdan boshqa hech narsa yozm
         val time = SimpleDateFormat("EEEE HH:mm", Locale("uz")).format(Date())
         val user = "Vaqt: $time\nOxirgi fikrlaring: ${history.takeLast(6).ifEmpty { listOf("yo'q") }}\n" +
             "Telefondagi ilovalar: $apps\nHozir nima qilasan?"
-        val raw = createProvider(prefs).chat(system, user)
-        return parse(raw)
+        return parse(chatWithAutoModel(user))
+    }
+
+    /** Model topilmasa (404 / o'chirilgan), provayderdan hozirgi ro'yxatni olib, mosini tanlaydi va eslab qoladi. */
+    private suspend fun chatWithAutoModel(user: String): String {
+        val provider = createProvider(prefs)
+        return try {
+            provider.chat(system, user)
+        } catch (e: IOException) {
+            val m = e.message.orEmpty()
+            val modelProblem = m.contains("HTTP 404") ||
+                m.contains("decommissioned", true) ||
+                m.contains("model_not_found", true) ||
+                m.contains("does not exist", true)
+            if (!modelProblem) throw e
+            val best = provider.pickModel(provider.listModels())
+                ?: throw IOException("Mos model topilmadi. Sozlamalarda modelni qo'lda yozing.")
+            prefs.model = best
+            createProvider(prefs).chat(system, user)
+        }
     }
 
     private fun parse(raw: String): Decision {
