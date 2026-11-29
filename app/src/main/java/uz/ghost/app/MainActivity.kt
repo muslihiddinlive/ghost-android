@@ -1,15 +1,16 @@
 package uz.ghost.app
 
-import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -42,6 +44,16 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun a11yEnabledInSettings(ctx: Context): Boolean {
+    val s = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        ?: return false
+    return s.split(':').any { it.contains(ctx.packageName) && it.contains("GhostAccessibilityService") }
+}
+
+private fun appDetails(ctx: Context) {
+    ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName)))
+}
+
 @Composable
 private fun SettingsScreen(tick: Int) {
     val ctx = LocalContext.current
@@ -60,6 +72,8 @@ private fun SettingsScreen(tick: Int) {
     LaunchedEffect(Unit) { while (true) { delay(1000); poll++ } }
     val overlayOk = remember(tick, poll) { Settings.canDrawOverlays(ctx) }
     val a11yOk = remember(tick, poll) { GhostAccessibilityService.inst != null }
+    val a11yEnabled = remember(tick, poll) { a11yEnabledInSettings(ctx) }
+    val notifOk = remember(tick, poll) { NotificationManagerCompat.from(ctx).areNotificationsEnabled() }
     val installOk = remember(tick, poll) { Updater.canInstall(ctx) }
     val running = remember(tick, poll) { GhostOverlayService.running }
     val sleeping = remember(tick, poll) { GhostOverlayService.sleeping }
@@ -69,7 +83,19 @@ private fun SettingsScreen(tick: Int) {
     var updMsg by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { try { upd = Updater.latest() } catch (_: Exception) { } }
 
-    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val diag = remember(tick, poll) {
+        buildString {
+            appendLine("build $cur, Android ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("overlay=$overlayOk, a11yYoqilgan=$a11yEnabled, a11yUlangan=$a11yOk, bildirishnoma=$notifOk")
+            appendLine("arvoh ishlayapti=$running, uxlayapti=$sleeping")
+            appendLine("jarayon yoshi: ${(System.currentTimeMillis() - GhostApp.startedAt) / 1000} soniya")
+            val f = GhostApp.crashFile(ctx)
+            if (f.exists()) {
+                appendLine("OXIRGI QULASH:")
+                appendLine(f.readText().take(1500))
+            } else appendLine("qulash yozuvi: yo'q")
+        }
+    }
 
     fun save() {
         prefs.provider = provider
@@ -205,28 +231,80 @@ private fun SettingsScreen(tick: Int) {
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (overlayOk) "Ekran ustida ko'rsatish: berilgan" else "Ekran ustida ko'rsatishga ruxsat") }
 
+        // Maxsus imkoniyatlar: 3 holat
+        val a11yLabel = when {
+            a11yOk -> "Maxsus imkoniyatlar: ISHLAYAPTI"
+            a11yEnabled -> "Maxsus imkoniyatlar: yoqilgan, lekin ULANMAGAN"
+            else -> "Maxsus imkoniyatlarni yoqish (ko'z va qo'l)"
+        }
         OutlinedButton(
             onClick = { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
             modifier = Modifier.fillMaxWidth()
-        ) { Text(if (a11yOk) "Maxsus imkoniyatlar (ko'z va qo'l): yoqilgan" else "Maxsus imkoniyatlarni yoqish (ko'z va qo'l)") }
-        if (!a11yOk) {
+        ) { Text(a11yLabel) }
+        if (a11yEnabled && !a11yOk) {
             Text(
-                "Android 13+ da, agar yoqib bo'lmasa: Sozlamalar > Ilovalar > Ghost > yuqoridagi ⋮ > 'Cheklangan sozlamalarga ruxsat berish', so'ng qayta urinib ko'ring.",
+                "Android bu xizmatni 'xato ishlayapti' deb belgilagan. Tuzatish: 1) Maxsus imkoniyatlarda Ghost ko'zlarini O'CHIRING. 2) Pastdagi 'Avto-ishga tushirish' va 'Batareya' tugmalarini bosib ruxsat bering. 3) Ghost'ni 'Uyg'otish' bilan ishga tushiring. 4) Maxsus imkoniyatlarda qayta YOQING.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        } else if (!a11yEnabled) {
+            Text(
+                "Yoqib bo'lmasa (Android 13+): 'Ilova sozlamalari' > yuqoridagi ⋮ > 'Cheklangan sozlamalarga ruxsat berish', so'ng qayta urining.",
                 style = MaterialTheme.typography.bodySmall
             )
         }
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            OutlinedButton(
-                onClick = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
-                modifier = Modifier.fillMaxWidth()
-            ) { Text("Bildirishnomaga ruxsat") }
-        }
+        OutlinedButton(
+            onClick = {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                )
+            },
+            enabled = !notifOk,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(if (notifOk) "Bildirishnoma: berilgan" else "Bildirishnomaga ruxsat") }
         OutlinedButton(
             onClick = { ctx.startActivity(Updater.unknownSourcesIntent(ctx)) },
             enabled = !installOk,
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (installOk) "Yangilanishlarni o'rnatish: berilgan" else "Yangilanishlarni o'rnatishga ruxsat") }
+
+        HorizontalDivider()
+        Text("Fonda ishlashi (Xiaomi uchun muhim)", style = MaterialTheme.typography.titleSmall)
+        OutlinedButton(
+            onClick = {
+                try {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + ctx.packageName))
+                    )
+                } catch (e: Exception) { appDetails(ctx) }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Batareya cheklovini olib tashlash") }
+        OutlinedButton(
+            onClick = {
+                try {
+                    ctx.startActivity(
+                        Intent().setComponent(
+                            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                        )
+                    )
+                } catch (e: Exception) { appDetails(ctx) }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Avto-ishga tushirish (Xiaomi)") }
+        OutlinedButton(onClick = { appDetails(ctx) }, modifier = Modifier.fillMaxWidth()) { Text("Ilova sozlamalari") }
+
+        HorizontalDivider()
+        Text("Diagnostika", style = MaterialTheme.typography.titleSmall)
+        Text(diag, style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(
+            onClick = {
+                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("ghost", diag))
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Diagnostikani nusxalash") }
 
         Text(
             "Eslatma: ekran matni va skrinshot AI provayderingizga (Groq/Gemini) yuboriladi. Ghost parol maydonlarini o'qimaydi.",
