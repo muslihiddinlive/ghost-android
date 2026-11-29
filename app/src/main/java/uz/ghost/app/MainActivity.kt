@@ -54,6 +54,18 @@ private fun appDetails(ctx: Context) {
     ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName)))
 }
 
+private val PROVIDER_NAMES = mapOf(
+    "groq" to "Groq", "gemini" to "Gemini", "openrouter" to "OpenRouter", "mistral" to "Mistral", "custom" to "Boshqa"
+)
+
+private val PROVIDER_HINTS = mapOf(
+    "groq" to "Kalit: console.groq.com (bepul; rasm ko'radigan model: Llama 4 Scout)",
+    "gemini" to "Kalit: aistudio.google.com/apikey (bepul; barcha flash modellari rasm ko'radi)",
+    "openrouter" to "Kalit: openrouter.ai/keys (':free' modellar bepul, karta shart emas; kuniga ~50 so'rov)",
+    "mistral" to "Kalit: console.mistral.ai (bepul Experiment tarifi; Pixtral rasm ko'radi)",
+    "custom" to "Istalgan OpenAI-compatible server: Base URL va modelni o'zingiz yozing"
+)
+
 @Composable
 private fun SettingsScreen(tick: Int) {
     val ctx = LocalContext.current
@@ -61,8 +73,10 @@ private fun SettingsScreen(tick: Int) {
     val scope = rememberCoroutineScope()
 
     var provider by remember { mutableStateOf(prefs.provider) }
-    var keysText by remember { mutableStateOf(prefs.allKeysText()) }
+    val keyStates = remember { PROVIDERS.associateWith { mutableStateOf(prefs.keysText(it)) } }
     var model by remember(provider) { mutableStateOf(prefs.modelOf(provider)) }
+    var visionModel by remember(provider) { mutableStateOf(prefs.visionOf(provider)) }
+    var shotMode by remember { mutableStateOf(prefs.shotMode) }
     var baseUrl by remember { mutableStateOf(prefs.baseUrl) }
     var interval by remember { mutableFloatStateOf(prefs.interval.toFloat()) }
     var autoTasks by remember { mutableStateOf(prefs.autoTasks) }
@@ -85,17 +99,13 @@ private fun SettingsScreen(tick: Int) {
     var updMsg by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { try { upd = Updater.latest() } catch (_: Exception) { } }
 
-    val parsed = prefs.parseKeys(keysText)
-    val nGroq = parsed.count { prefs.classify(it) == "groq" }
-    val nGemini = parsed.count { prefs.classify(it) == "gemini" }
-    val nOther = parsed.count { prefs.classify(it) == "custom" }
-
     val diag = remember(tick, poll) {
         buildString {
             appendLine("build $cur, Android ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("overlay=$overlayOk, a11yYoqilgan=$a11yEnabled, a11yUlangan=$a11yOk, bildirishnoma=$notifOk")
             appendLine("arvoh ishlayapti=$running, uxlayapti=$sleeping")
-            appendLine("kalitlar: groq=${prefs.keys("groq").size}, gemini=${prefs.keys("gemini").size}, boshqa=${prefs.keys("custom").size}")
+            appendLine("kalitlar: " + PROVIDERS.joinToString(", ") { it + "=" + prefs.keys(it).size })
+            appendLine("skrinshot rejimi=${prefs.shotMode}, asosiy provayder=${prefs.provider}")
             appendLine("jarayon yoshi: ${(System.currentTimeMillis() - GhostApp.startedAt) / 1000} soniya")
             val f = GhostApp.crashFile(ctx)
             if (f.exists()) {
@@ -106,16 +116,28 @@ private fun SettingsScreen(tick: Int) {
     }
 
     fun save() {
-        prefs.setAllKeys(keysText)
-        keysText = prefs.allKeysText()
+        for (p in PROVIDERS) {
+            val st = keyStates[p]!!
+            prefs.setKeysText(p, st.value)
+            st.value = prefs.keysText(p)
+        }
         prefs.provider = provider
         prefs.setModelOf(provider, model)
+        prefs.setVisionOf(provider, visionModel)
+        prefs.shotMode = shotMode
         prefs.baseUrl = baseUrl
         prefs.interval = interval.toInt()
         prefs.autoTasks = autoTasks
         prefs.contextWatch = ctxWatch
         prefs.fallback = fallback
         saved = true
+    }
+
+    fun pick(id: String) {
+        prefs.setModelOf(provider, model)
+        prefs.setVisionOf(provider, visionModel)
+        provider = id
+        saved = false
     }
 
     fun svc(action: String) = Intent(ctx, GhostOverlayService::class.java).setAction(action)
@@ -191,49 +213,75 @@ private fun SettingsScreen(tick: Int) {
         }
 
         HorizontalDivider()
-        Text("AI provayder va kalitlar", style = MaterialTheme.typography.titleSmall)
+        Text("AI provayderlar va kalitlar", style = MaterialTheme.typography.titleSmall)
         Text("Asosiy provayder:", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("groq" to "Groq", "gemini" to "Gemini", "custom" to "Boshqa").forEach { (id, label) ->
-                FilterChip(
-                    selected = provider == id,
-                    onClick = {
-                        prefs.setModelOf(provider, model)
-                        provider = id
-                        saved = false
-                    },
-                    label = { Text(label) }
+            listOf("groq", "gemini", "openrouter").forEach { id ->
+                FilterChip(selected = provider == id, onClick = { pick(id) }, label = { Text(PROVIDER_NAMES[id]!!) })
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("mistral", "custom").forEach { id ->
+                FilterChip(selected = provider == id, onClick = { pick(id) }, label = { Text(PROVIDER_NAMES[id]!!) })
+            }
+        }
+        Text(PROVIDER_HINTS[provider] ?: "", style = MaterialTheme.typography.bodySmall)
+
+        Text(
+            "Kalitlar (har qatorga bittadan; istagancha qo'shing: biri limitga yetsa, keyingisiga o'tadi):",
+            style = MaterialTheme.typography.bodySmall
+        )
+        PROVIDERS.forEach { p ->
+            val st = keyStates[p]!!
+            if (p != "custom" || provider == "custom" || st.value.isNotBlank()) {
+                OutlinedTextField(
+                    value = st.value,
+                    onValueChange = { st.value = it; saved = false },
+                    label = { Text(PROVIDER_NAMES[p]!! + " kalitlari: " + prefs.parseKeys(st.value).size + " ta") },
+                    minLines = 1,
+                    maxLines = 5,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
         }
-        OutlinedTextField(
-            value = keysText, onValueChange = { keysText = it; saved = false },
-            label = { Text("API kalitlar (har qatorga bittadan)") },
-            minLines = 3,
-            maxLines = 8,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Text(
-            "Kalitlar: Groq $nGroq  ·  Gemini $nGemini  ·  Boshqa $nOther. Istagancha kalit qo'shing: biri limitga yetsa, avtomatik keyingisiga o'tadi. Groq (gsk_...) va Gemini (AIza...) kalitlarini aralash yozsangiz ham o'zi ajratadi.",
-            style = MaterialTheme.typography.bodySmall
-        )
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("Zaxira: asosiy provayder limitga yetsa, boshqasiga o'tish", modifier = Modifier.weight(1f))
             Switch(checked = fallback, onCheckedChange = { fallback = it; saved = false })
         }
         OutlinedTextField(
             value = model, onValueChange = { model = it; saved = false },
-            label = { Text("Asosiy provayder modeli (bo'sh = avtomatik)") },
+            label = { Text(PROVIDER_NAMES[provider]!! + ": matn modeli (bo'sh = avtomatik)") },
             singleLine = true, modifier = Modifier.fillMaxWidth()
         )
-        if (nOther > 0 || provider == "custom") {
+        OutlinedTextField(
+            value = visionModel, onValueChange = { visionModel = it; saved = false },
+            label = { Text(PROVIDER_NAMES[provider]!! + ": rasm (skrinshot) modeli (bo'sh = avtomatik)") },
+            singleLine = true, modifier = Modifier.fillMaxWidth()
+        )
+        if (provider == "custom" || prefs.keys("custom").isNotEmpty()) {
             OutlinedTextField(
                 value = baseUrl, onValueChange = { baseUrl = it; saved = false },
-                label = { Text("Base URL (OpenAI-compatible, masalan https://.../v1)") },
+                label = { Text("Boshqa: Base URL (masalan https://.../v1)") },
                 singleLine = true, modifier = Modifier.fillMaxWidth()
             )
         }
+
+        Text("Skrinshotni qanday o'qish", style = MaterialTheme.typography.titleSmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("auto" to "Avto", "vision" to "Rasm modeli", "ocr" to "Telefonda OCR").forEach { (id, label) ->
+                FilterChip(selected = shotMode == id, onClick = { shotMode = id; saved = false }, label = { Text(label) })
+            }
+        }
+        Text(
+            when (shotMode) {
+                "vision" -> "Skrinshot AI provayderga rasm sifatida yuboriladi. Rasm modeli ishlamasa, rasmsiz davom etadi."
+                "ocr" -> "Skrinshot internetga chiqmaydi: matni telefonning o'zida o'qiladi (lotin yozuvi) va faqat matn AI ga yuboriladi. Rasmdagi narsalarni (rasm, rang) tushunmaydi."
+                else -> "Avval rasm modeli ishlatiladi; u ishlamasa (limit, xato), telefonda o'qilgan OCR matniga o'tadi."
+            },
+            style = MaterialTheme.typography.bodySmall
+        )
+
         Text("Arvoh har ${interval.toInt()} soniyada o'ylaydi", style = MaterialTheme.typography.titleSmall)
         Slider(value = interval, onValueChange = { interval = it; saved = false }, valueRange = 15f..180f)
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -335,7 +383,7 @@ private fun SettingsScreen(tick: Int) {
         ) { Text("Diagnostikani nusxalash") }
 
         Text(
-            "Eslatma: ekran matni va skrinshot AI provayderingizga (Groq/Gemini) yuboriladi. Ghost parol maydonlarini o'qimaydi.",
+            "Eslatma: ekran matni va skrinshot (OCR rejimidan tashqari) AI provayderingizga yuboriladi. Ghost parol maydonlarini o'qimaydi.",
             style = MaterialTheme.typography.bodySmall
         )
     }

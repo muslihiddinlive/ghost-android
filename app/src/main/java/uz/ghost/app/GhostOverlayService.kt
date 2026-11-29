@@ -79,6 +79,7 @@ class GhostOverlayService : Service() {
     private var thinking = false
     private var lastAutoTask = 0L
     private var lastCtxHash = 0
+    private var contextBusy = false
     private val history = ArrayDeque<String>()
 
     // jonli yordamchi (chat) holati
@@ -367,8 +368,6 @@ class GhostOverlayService : Service() {
         }
     }
 
-    private var contextBusy = false
-
     /** Ilk ishga tushish: AI ilovalardan biriga kirib, ensasini qotirish. true = bu safar think() kerak emas. */
     private fun maybeFirstMission(): Boolean {
         if (prefs.firstRunDone || prefs.apiKey.isBlank()) return false
@@ -431,7 +430,7 @@ class GhostOverlayService : Service() {
                 Agent(
                     applicationContext, prefs,
                     { t -> say(t, 6000) },
-                    { screenshotClean() },
+                    { lookClean() },
                     { q -> confirmUi(q) },
                     user
                 ).run(goal, steps)
@@ -505,17 +504,25 @@ class GhostOverlayService : Service() {
         }
     }
 
-    /** Arvoh va oynalarini yashirib, toza skrinshot oladi. */
-    private suspend fun screenshotClean(): String? {
-        val acc = GhostAccessibilityService.inst ?: return null
+    /**
+     * Arvoh va oynalarini yashirib, toza skrinshot oladi va rejimga qarab tayyorlaydi:
+     * auto = rasm (b64) + OCR (zaxira), vision = faqat rasm, ocr = faqat telefonda o'qilgan matn.
+     */
+    private suspend fun lookClean(): ShotResult {
+        val acc = GhostAccessibilityService.inst ?: return ShotResult(null, null)
         val views: List<View> = listOfNotNull<View>(ghost, if (bubbleShown) bubble else null, chatView)
         views.forEach { it.visibility = View.INVISIBLE }
         delay(250)
-        try {
-            return acc.screenshotB64()
+        val bmp = try {
+            acc.screenshotBitmap()
         } finally {
             views.forEach { it.visibility = View.VISIBLE }
         }
+        if (bmp == null) return ShotResult(null, null)
+        val mode = prefs.shotMode
+        val b64 = if (mode != "ocr") Shots.toB64(bmp) else null
+        val ocr = if (mode != "vision") Ocr.read(bmp) else null
+        return ShotResult(b64, ocr)
     }
 
     // ---------- Jonli yordamchi (chat) ----------
@@ -661,7 +668,7 @@ class GhostOverlayService : Service() {
                 if (prefs.apiKey.isBlank()) throw IllegalStateException("API kalit kiritilmagan")
                 val acc = GhostAccessibilityService.inst
                 val screen = acc?.dumpScreen(3000)
-                val shot = if (eyeOn && acc != null) screenshotClean() else null
+                val shot = if (eyeOn && acc != null) lookClean() else null
                 val r = brain.chat(chatMsgs.takeLast(12), screen, shot)
                 tv.text = if (r.note.isNotEmpty()) r.reply + "\n\n(" + r.note + ")" else r.reply
                 chatMsgs.add(Msg("assistant", r.reply))

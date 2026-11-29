@@ -7,6 +7,7 @@ import android.net.Uri
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import java.io.IOException
 import java.net.URLEncoder
 
 val BANK_WORDS = listOf(
@@ -34,7 +35,7 @@ class Agent(
     private val ctx: Context,
     private val prefs: Prefs,
     private val say: (String) -> Unit,
-    private val shot: suspend () -> String?,
+    private val shot: suspend () -> ShotResult,
     private val confirm: suspend (String) -> Boolean,
     private val userInitiated: Boolean
 ) {
@@ -53,7 +54,7 @@ Vositalar:
 - back, home: arg bo'sh
 - wait: arg=soniya (1-15)
 - wait_reply: arg=maks. soniya (5-60). type_send DAN KEYIN chaqir: javob yozilib bo'lguncha kutadi va javob MATNINI qaytaradi
-- look: keyingi qadamda ekran skrinshoti ham beriladi (murakkab ekranlar uchun)
+- look: keyingi qadamda ekran skrinshoti (yoki undagi matn, OCR) ham beriladi (murakkab ekranlar uchun)
 - finish: arg=foydalanuvchiga yakuniy xabar (o'qigan narsang bo'lsa, qisqa xulosa)
 Qoidalar:
 - AI chat ilovasida: type_send -> wait_reply -> javobni o'qi -> say bilan javobga qisqa reaksiya ber -> javobga tayanib keyingi savol.
@@ -77,8 +78,9 @@ Qoidalar:
             }
             val screen = acc?.dumpScreen(2600)
                 ?: "(Accessibility yoqilmagan: faqat open_app, chrome_search, open_url ishlaydi)"
-            val img = if (look && acc != null) shot() else null
+            val sr = if (look && acc != null) shot() else null
             look = false
+            val img = sr?.b64
             val showApps = steps.isEmpty() || steps.last().contains("topilmadi")
             val user = buildString {
                 appendLine("MAQSAD: $goal")
@@ -87,9 +89,20 @@ Qoidalar:
                 if (steps.isEmpty()) appendLine("(hali yo'q)") else steps.takeLast(10).forEach { appendLine(it) }
                 appendLine("EKRAN (qadam $n/$maxSteps):")
                 appendLine(screen)
+                if (img == null && !sr?.ocr.isNullOrBlank()) {
+                    appendLine("EKRAN OCR (rasmdagi matn):")
+                    appendLine(sr?.ocr)
+                }
                 append("Keyingi qadam?")
             }
-            val raw = Ai.chat(prefs, system, listOf(Msg("user", user, img)), vision = img != null)
+            val raw = try {
+                Ai.chat(prefs, system, listOf(Msg("user", user, img)), vision = img != null)
+            } catch (e: IOException) {
+                if (img == null) throw e
+                // rasm modeli ishlamadi: OCR matni bilan (yoki rasmsiz) davom etamiz
+                val u2 = if (!sr?.ocr.isNullOrBlank()) user + "\nEKRAN OCR (rasmdagi matn):\n" + sr?.ocr else user
+                Ai.chat(prefs, system, listOf(Msg("user", u2)), vision = false)
+            }
             val j = extractJson(raw)
             if (j == null) {
                 steps.add("$n. (javob JSON emas, qayta urin)")

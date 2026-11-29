@@ -77,7 +77,7 @@ Bank, to'lov, messenjer va sozlamalarga o'zingcha tegma. JSONdan boshqa hech nar
 
     private val chatSystem = """
 Sen "Ghost" — foydalanuvchining jonli telefon yordamchisisan (ekranda suzib yuruvchi arvoh). O'zbek tilida (lotin), samimiy va aniq javob ber.
-Senga ba'zan foydalanuvchi ekranining matni va/yoki skrinshoti beriladi — undan foydalan. Ma'lumot bo'lmasa, taxmin qilib to'qima.
+Senga ba'zan foydalanuvchi ekranining matni, skrinshoti yoki undan o'qilgan OCR matni beriladi — undan foydalan. Ma'lumot bo'lmasa, taxmin qilib to'qima.
 FAQAT bitta JSON qaytar: {"reply":"foydalanuvchiga javob","do":""}
 "do" faqat foydalanuvchi telefonda amal bajarishni aniq so'raganda to'ldiriladi: ilovani ochish, Chrome'da qidirish, AI ilovaga (ChatGPT, Gemini va h.k.) berilgan mavzuda yozish, messenjerda (Telegram va h.k.) xabarlarni o'qish yoki kimgadir yozish va h.k.
 "do" ga aniq maqsadni o'zbekcha yoz (foydalanuvchi bergan mavzu va ismlarni saqlagan holda); agent uni bajaradi. Messenjerda xabar yuborishdan oldin tizim foydalanuvchidan alohida tasdiq so'raydi.
@@ -120,26 +120,37 @@ Oddiy savol yoki suhbatda "do" bo'sh bo'lsin. Bank, to'lov, parol bilan bog'liq 
             "AI ilova topilmasa, finish qilib shuni ayt."
     }
 
-    suspend fun chat(history: List<Msg>, screen: String?, shot: String?): ChatResult {
-        fun build(img: String?): List<Msg> {
+    /**
+     * shot: skrinshot natijasi. b64 bo'lsa rasm modeli ishlatiladi; u xato bersa OCR matniga (bo'lsa) o'tiladi.
+     */
+    suspend fun chat(history: List<Msg>, screen: String?, shot: ShotResult?): ChatResult {
+        fun build(img: String?, ocr: String?): List<Msg> {
             val msgs = history.toMutableList()
             while (msgs.isNotEmpty() && msgs[0].role != "user") msgs.removeAt(0)
             val last = msgs.lastIndex
             if (last >= 0) {
                 val m = msgs[last]
-                val text = if (screen != null) m.text + "\n\n[EKRAN MATNI]\n" + screen else m.text
+                var text = m.text
+                if (screen != null) text += "\n\n[EKRAN MATNI]\n" + screen
+                if (!ocr.isNullOrBlank()) text += "\n\n[EKRAN OCR (rasmdagi matn)]\n" + ocr
                 msgs[last] = m.copy(text = text, imageB64 = img)
             }
             return msgs
         }
 
         var note = ""
-        val raw = try {
-            Ai.chat(prefs, chatSystem, build(shot), vision = shot != null)
-        } catch (e: IOException) {
-            if (shot == null) throw e
-            note = "skrinshotsiz javob: rasm modeli ishlamadi (${e.message?.take(80)})"
-            Ai.chat(prefs, chatSystem, build(null), vision = false)
+        val img = shot?.b64
+        val raw = if (img != null) {
+            try {
+                Ai.chat(prefs, chatSystem, build(img, null), vision = true)
+            } catch (e: IOException) {
+                val hasOcr = !shot.ocr.isNullOrBlank()
+                note = "rasm modeli ishlamadi (${e.message?.take(80)}): " +
+                    (if (hasOcr) "telefondagi OCR matni ishlatildi" else "skrinshotsiz javob")
+                Ai.chat(prefs, chatSystem, build(null, shot.ocr), vision = false)
+            }
+        } else {
+            Ai.chat(prefs, chatSystem, build(null, shot?.ocr), vision = false)
         }
         val j = extractJson(raw) ?: return ChatResult(raw.trim(), "", note)
         val reply = j.optString("reply", raw).ifBlank { raw }

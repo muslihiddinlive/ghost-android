@@ -62,7 +62,7 @@ interface LlmProvider {
     fun pickVisionModel(ids: List<String>): String?
 }
 
-/** Groq va har qanday OpenAI-compatible API uchun. */
+/** Groq, OpenRouter, Mistral va har qanday OpenAI-compatible API uchun. */
 class OpenAiCompatProvider(
     private val baseUrl: String,
     private val key: String,
@@ -70,6 +70,7 @@ class OpenAiCompatProvider(
 ) : LlmProvider {
 
     private val auth get() = mapOf("Authorization" to "Bearer $key")
+    private var visionIds: Set<String> = emptySet()
 
     override suspend fun chat(system: String, msgs: List<Msg>): String {
         val arr = JSONArray().put(JSONObject().put("role", "system").put("content", system))
@@ -99,19 +100,37 @@ class OpenAiCompatProvider(
 
     override suspend fun listModels(): List<String> {
         val arr = JSONObject(Http.get("$baseUrl/models", auth)).getJSONArray("data")
-        return (0 until arr.length()).map { arr.getJSONObject(it).getString("id") }
+        val ids = ArrayList<String>()
+        val vis = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val id = o.getString("id")
+            ids.add(id)
+            // OpenRouter: architecture.input_modalities, Mistral: capabilities.vision
+            val mods = o.optJSONObject("architecture")?.optJSONArray("input_modalities")
+            if (mods != null) {
+                for (k in 0 until mods.length()) if (mods.getString(k) == "image") vis.add(id)
+            }
+            if (o.optJSONObject("capabilities")?.optBoolean("vision", false) == true) vis.add(id)
+        }
+        visionIds = vis
+        return ids
     }
 
     private val notChat = listOf(
         "whisper", "guard", "tts", "orpheus", "embed", "compound",
-        "safeguard", "playai", "transcribe"
+        "safeguard", "playai", "transcribe", "moderation", "ocr"
     )
 
     override fun pickModel(ids: List<String>): String? {
-        val ok = ids.filter { id -> notChat.none { id.contains(it, true) } && !id.contains("vision", true) }
+        var ok = ids.filter { id -> notChat.none { id.contains(it, true) } && !id.contains("vision", true) }
+        if (baseUrl.contains("openrouter")) {
+            val free = ok.filter { it.endsWith(":free") }
+            if (free.isNotEmpty()) ok = free
+        }
         val want = listOf(
-            "llama-3.3-70b", "gpt-oss-120b", "llama-4-maverick", "gpt-oss-20b",
-            "kimi", "qwen", "llama-3.1-8b", "llama"
+            "llama-3.3-70b", "gpt-oss-120b", "mistral-small", "mistral-large", "llama-4-maverick",
+            "gpt-oss-20b", "kimi", "qwen", "llama-3.1-8b", "llama"
         )
         for (w in want) ok.firstOrNull { it.contains(w, true) }?.let { return it }
         return ok.firstOrNull()
@@ -119,7 +138,16 @@ class OpenAiCompatProvider(
 
     override fun pickVisionModel(ids: List<String>): String? {
         val ok = ids.filter { id -> notChat.none { id.contains(it, true) } }
-        val want = listOf("llama-4-scout", "llama-4-maverick", "qwen3.6", "-vl", "vision")
+        var pool = ok.filter { it in visionIds }
+        if (baseUrl.contains("openrouter")) {
+            val free = pool.filter { it.endsWith(":free") }
+            if (free.isNotEmpty()) pool = free
+        }
+        val want = listOf(
+            "llama-4-scout", "pixtral-large", "pixtral", "llama-4-maverick", "gemini", "qwen", "-vl", "vision"
+        )
+        for (w in want) pool.firstOrNull { it.contains(w, true) }?.let { return it }
+        pool.firstOrNull()?.let { return it }
         for (w in want) ok.firstOrNull { it.contains(w, true) }?.let { return it }
         return null
     }
@@ -183,6 +211,8 @@ fun createProvider(p: Prefs, provider: String, key: String, vision: Boolean = fa
     val model = if (vision) p.effectiveVisionModel(provider) else p.effectiveModel(provider)
     return when (provider) {
         "gemini" -> GeminiProvider(key, model)
+        "openrouter" -> OpenAiCompatProvider("https://openrouter.ai/api/v1", key, model)
+        "mistral" -> OpenAiCompatProvider("https://api.mistral.ai/v1", key, model)
         "custom" -> OpenAiCompatProvider(p.baseUrl, key, model)
         else -> OpenAiCompatProvider("https://api.groq.com/openai/v1", key, model)
     }
@@ -218,7 +248,7 @@ object Ai {
         val primary = prefs.provider
         val primaryHas = prefs.keys(primary).isNotEmpty()
         val out = mutableListOf<Cand>()
-        for (p in listOf(primary) + listOf("groq", "gemini", "custom").filter { it != primary }) {
+        for (p in listOf(primary) + PROVIDERS.filter { it != primary }) {
             if (p != primary && primaryHas && !prefs.fallback) continue
             if (p == "custom" && prefs.baseUrl.isBlank()) continue
             val ks = prefs.keys(p)
@@ -255,7 +285,10 @@ object Ai {
             val modelProblem = m.contains("HTTP 404") ||
                 m.contains("decommissioned", true) ||
                 m.contains("model_not_found", true) ||
-                m.contains("does not exist", true)
+                m.contains("does not exist", true) ||
+                m.contains("not a valid model", true) ||
+                m.contains("No endpoints", true) ||
+                m.contains("invalid model", true)
             if (!modelProblem) throw e
             val ids = provider.listModels()
             val best = (if (vision) provider.pickVisionModel(ids) else provider.pickModel(ids))
