@@ -61,12 +61,13 @@ private fun SettingsScreen(tick: Int) {
     val scope = rememberCoroutineScope()
 
     var provider by remember { mutableStateOf(prefs.provider) }
-    var apiKey by remember { mutableStateOf(prefs.apiKey) }
-    var model by remember { mutableStateOf(prefs.model) }
+    var keysText by remember { mutableStateOf(prefs.allKeysText()) }
+    var model by remember(provider) { mutableStateOf(prefs.modelOf(provider)) }
     var baseUrl by remember { mutableStateOf(prefs.baseUrl) }
     var interval by remember { mutableFloatStateOf(prefs.interval.toFloat()) }
     var autoTasks by remember { mutableStateOf(prefs.autoTasks) }
     var ctxWatch by remember { mutableStateOf(prefs.contextWatch) }
+    var fallback by remember { mutableStateOf(prefs.fallback) }
     var saved by remember { mutableStateOf(false) }
 
     var poll by remember { mutableIntStateOf(0) }
@@ -84,11 +85,17 @@ private fun SettingsScreen(tick: Int) {
     var updMsg by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { try { upd = Updater.latest() } catch (_: Exception) { } }
 
+    val parsed = prefs.parseKeys(keysText)
+    val nGroq = parsed.count { prefs.classify(it) == "groq" }
+    val nGemini = parsed.count { prefs.classify(it) == "gemini" }
+    val nOther = parsed.count { prefs.classify(it) == "custom" }
+
     val diag = remember(tick, poll) {
         buildString {
             appendLine("build $cur, Android ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("overlay=$overlayOk, a11yYoqilgan=$a11yEnabled, a11yUlangan=$a11yOk, bildirishnoma=$notifOk")
             appendLine("arvoh ishlayapti=$running, uxlayapti=$sleeping")
+            appendLine("kalitlar: groq=${prefs.keys("groq").size}, gemini=${prefs.keys("gemini").size}, boshqa=${prefs.keys("custom").size}")
             appendLine("jarayon yoshi: ${(System.currentTimeMillis() - GhostApp.startedAt) / 1000} soniya")
             val f = GhostApp.crashFile(ctx)
             if (f.exists()) {
@@ -99,13 +106,15 @@ private fun SettingsScreen(tick: Int) {
     }
 
     fun save() {
+        prefs.setAllKeys(keysText)
+        keysText = prefs.allKeysText()
         prefs.provider = provider
-        prefs.apiKey = apiKey
-        prefs.model = model
+        prefs.setModelOf(provider, model)
         prefs.baseUrl = baseUrl
         prefs.interval = interval.toInt()
         prefs.autoTasks = autoTasks
         prefs.contextWatch = ctxWatch
+        prefs.fallback = fallback
         saved = true
     }
 
@@ -182,29 +191,43 @@ private fun SettingsScreen(tick: Int) {
         }
 
         HorizontalDivider()
-        Text("AI provayder", style = MaterialTheme.typography.titleSmall)
+        Text("AI provayder va kalitlar", style = MaterialTheme.typography.titleSmall)
+        Text("Asosiy provayder:", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("groq" to "Groq", "gemini" to "Gemini", "custom" to "Boshqa").forEach { (id, label) ->
                 FilterChip(
                     selected = provider == id,
-                    onClick = { provider = id; saved = false },
+                    onClick = {
+                        prefs.setModelOf(provider, model)
+                        provider = id
+                        saved = false
+                    },
                     label = { Text(label) }
                 )
             }
         }
         OutlinedTextField(
-            value = apiKey, onValueChange = { apiKey = it; saved = false },
-            label = { Text("API kalit") },
-            singleLine = true,
+            value = keysText, onValueChange = { keysText = it; saved = false },
+            label = { Text("API kalitlar (har qatorga bittadan)") },
+            minLines = 3,
+            maxLines = 8,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth()
         )
+        Text(
+            "Kalitlar: Groq $nGroq  ·  Gemini $nGemini  ·  Boshqa $nOther. Istagancha kalit qo'shing: biri limitga yetsa, avtomatik keyingisiga o'tadi. Groq (gsk_...) va Gemini (AIza...) kalitlarini aralash yozsangiz ham o'zi ajratadi.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("Zaxira: asosiy provayder limitga yetsa, boshqasiga o'tish", modifier = Modifier.weight(1f))
+            Switch(checked = fallback, onCheckedChange = { fallback = it; saved = false })
+        }
         OutlinedTextField(
             value = model, onValueChange = { model = it; saved = false },
-            label = { Text("Model (bo'sh = avtomatik)") },
+            label = { Text("Asosiy provayder modeli (bo'sh = avtomatik)") },
             singleLine = true, modifier = Modifier.fillMaxWidth()
         )
-        if (provider == "custom") {
+        if (nOther > 0 || provider == "custom") {
             OutlinedTextField(
                 value = baseUrl, onValueChange = { baseUrl = it; saved = false },
                 label = { Text("Base URL (OpenAI-compatible, masalan https://.../v1)") },

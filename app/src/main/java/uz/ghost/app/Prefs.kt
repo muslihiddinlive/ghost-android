@@ -4,7 +4,7 @@ import android.content.Context
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
-/** API kalit va sozlamalar shifrlangan holda saqlanadi. */
+/** API kalitlar va sozlamalar shifrlangan holda saqlanadi. */
 class Prefs(ctx: Context) {
     private val sp = EncryptedSharedPreferences.create(
         ctx, "ghost_secure",
@@ -13,21 +13,69 @@ class Prefs(ctx: Context) {
         EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
     )
 
+    private val provs = listOf("groq", "gemini", "custom")
+
     private fun str(k: String, d: String = ""): String = sp.getString(k, d) ?: d
     private fun put(k: String, v: String) = sp.edit().putString(k, v).apply()
 
-    var provider: String   // groq | gemini | custom
+    init {
+        // eski (bitta) kalitni yangi ko'p-kalitli omborga ko'chirish
+        val old = (sp.getString("apiKey", "") ?: "").trim()
+        if (old.isNotEmpty()) {
+            if (provs.all { keys(it).isEmpty() }) {
+                val c = classify(old)
+                put("keys_" + (if (c == "custom") provider else c), old)
+            }
+            sp.edit().remove("apiKey").apply()
+        }
+    }
+
+    var provider: String   // asosiy provayder: groq | gemini | custom
         get() = str("provider", "groq")
         set(v) = put("provider", v)
-    var apiKey: String
-        get() = str("apiKey")
-        set(v) = put("apiKey", v.trim())
+
+    // ---- Kalitlar (har provayder uchun bir nechta) ----
+    fun keys(p: String): List<String> =
+        str("keys_$p").split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    /** Kamida bitta kalit bormi (qaysi provayderda bo'lishidan qat'i nazar). */
+    val apiKey: String
+        get() = (listOf(provider) + provs).flatMap { keys(it) }.firstOrNull() ?: ""
+
+    fun allKeysText(): String = provs.flatMap { keys(it) }.joinToString("\n")
+
+    /** Kalit turini boshlanishidan aniqlaydi: gsk_ = Groq, AIza = Gemini, qolgani = boshqa. */
+    fun classify(key: String): String = when {
+        key.startsWith("gsk_") -> "groq"
+        key.startsWith("AIza") -> "gemini"
+        else -> "custom"
+    }
+
+    fun parseKeys(text: String): List<String> =
+        text.split('\n', ',', ';', ' ', '\t').map { it.trim() }.filter { it.length >= 8 }.distinct()
+
+    fun setAllKeys(text: String) {
+        val all = parseKeys(text)
+        for (p in provs) put("keys_$p", all.filter { classify(it) == p }.joinToString("\n"))
+    }
+
+    var fallback: Boolean   // asosiy provayder limitda bo'lsa, boshqasiga o'tish
+        get() = sp.getBoolean("fallback", true)
+        set(v) = sp.edit().putBoolean("fallback", v).apply()
+
+    // ---- Modellar (har provayder uchun alohida) ----
+    fun modelOf(p: String): String = str("model_$p")
+    fun setModelOf(p: String, v: String) = put("model_$p", v.trim())
+    fun visionOf(p: String): String = str("vision_$p")
+    fun setVisionOf(p: String, v: String) = put("vision_$p", v.trim())
+
     var model: String
-        get() = str("model")
-        set(v) = put("model", v.trim())
+        get() = modelOf(provider)
+        set(v) = setModelOf(provider, v)
     var visionModel: String
-        get() = str("visionModel")
-        set(v) = put("visionModel", v.trim())
+        get() = visionOf(provider)
+        set(v) = setVisionOf(provider, v)
+
     var baseUrl: String    // faqat custom (OpenAI-compatible) uchun
         get() = str("baseUrl")
         set(v) = put("baseUrl", v.trim().trimEnd('/'))
@@ -57,18 +105,18 @@ class Prefs(ctx: Context) {
         taskLog = l.joinToString("|")
     }
 
-    fun effectiveModel(): String = model.ifBlank {
-        when (provider) {
+    fun effectiveModel(p: String = provider): String = modelOf(p).ifBlank {
+        when (p) {
             "gemini" -> "gemini-2.5-flash"
             else -> "llama-3.3-70b-versatile"
         }
     }
 
     /** Rasm ko'ra oladigan model. Gemini'ning flash modellari rasm ko'radi. */
-    fun effectiveVisionModel(): String = visionModel.ifBlank {
-        when (provider) {
+    fun effectiveVisionModel(p: String = provider): String = visionOf(p).ifBlank {
+        when (p) {
             "groq" -> "meta-llama/llama-4-scout-17b-16e-instruct"
-            else -> effectiveModel()
+            else -> effectiveModel(p)
         }
     }
 }

@@ -179,35 +179,56 @@ class GeminiProvider(private val key: String, private val model: String) : LlmPr
     override fun pickVisionModel(ids: List<String>): String? = pickModel(ids)
 }
 
-fun createProvider(p: Prefs, vision: Boolean = false): LlmProvider {
-    val model = if (vision) p.effectiveVisionModel() else p.effectiveModel()
-    return when (p.provider) {
-        "gemini" -> GeminiProvider(p.apiKey, model)
-        "custom" -> OpenAiCompatProvider(p.baseUrl, p.apiKey, model)
-        else -> OpenAiCompatProvider("https://api.groq.com/openai/v1", p.apiKey, model)
+fun createProvider(p: Prefs, provider: String, key: String, vision: Boolean = false): LlmProvider {
+    val model = if (vision) p.effectiveVisionModel(provider) else p.effectiveModel(provider)
+    return when (provider) {
+        "gemini" -> GeminiProvider(key, model)
+        "custom" -> OpenAiCompatProvider(p.baseUrl, key, model)
+        else -> OpenAiCompatProvider("https://api.groq.com/openai/v1", key, model)
     }
 }
 
 /**
  * Hamma AI chaqiruvlari shu yerdan o'tadi:
- * - bir vaqtda faqat bitta so'rov (arvoh fonda ishlayotganda ham chat limitga urilmaydi),
- * - 429 (limit) bo'lsa, serverning "try again in ..." vaqtigacha kutib qayta uriniladi,
+ * - bir vaqtda faqat bitta so'rov;
+ * - bir nechta kalit: navbat bilan ishlatiladi, biri limitga (429) yetsa yoki yaroqsiz (401/403) bo'lsa keyingisiga o'tadi;
+ * - asosiy provayder tugasa, boshqa provayderga (kaliti bo'lsa) o'tadi;
  * - model topilmasa o'zi tuzatadi.
  */
 object Ai {
     private val lock = Mutex()
     private var lastCall = 0L
+    private var rr = 0
+    private val cooldown = HashMap<String, Long>()
+
+    private class Cand(val provider: String, val key: String)
 
     suspend fun chat(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean = false): String =
         lock.withLock {
             val gap = System.currentTimeMillis() - lastCall
-            if (gap < 1200) delay(1200 - gap)
+            if (gap < 1000) delay(1000 - gap)
             try {
                 call(prefs, system, msgs, vision)
             } finally {
                 lastCall = System.currentTimeMillis()
             }
         }
+
+    private fun candidates(prefs: Prefs): List<Cand> {
+        val primary = prefs.provider
+        val primaryHas = prefs.keys(primary).isNotEmpty()
+        val out = mutableListOf<Cand>()
+        for (p in listOf(primary) + listOf("groq", "gemini", "custom").filter { it != primary }) {
+            if (p != primary && primaryHas && !prefs.fallback) continue
+            if (p == "custom" && prefs.baseUrl.isBlank()) continue
+            val ks = prefs.keys(p)
+            if (ks.isEmpty()) continue
+            val start = rr % ks.size
+            for (i in ks.indices) out.add(Cand(p, ks[(start + i) % ks.size]))
+        }
+        rr++
+        return out
+    }
 
     private fun waitMs(msg: String): Long {
         val i = msg.indexOf("try again in ")
@@ -225,32 +246,56 @@ object Ai {
         return if (total <= 0.0) 8000L else (total + 500.0).toLong()
     }
 
+    private suspend fun attempt(prefs: Prefs, c: Cand, system: String, msgs: List<Msg>, vision: Boolean): String {
+        var provider = createProvider(prefs, c.provider, c.key, vision)
+        try {
+            return provider.chat(system, msgs)
+        } catch (e: IOException) {
+            val m = e.message.orEmpty()
+            val modelProblem = m.contains("HTTP 404") ||
+                m.contains("decommissioned", true) ||
+                m.contains("model_not_found", true) ||
+                m.contains("does not exist", true)
+            if (!modelProblem) throw e
+            val ids = provider.listModels()
+            val best = (if (vision) provider.pickVisionModel(ids) else provider.pickModel(ids))
+                ?: throw IOException("Mos model topilmadi. Sozlamalarda modelni qo'lda yozing.")
+            if (vision) prefs.setVisionOf(c.provider, best) else prefs.setModelOf(c.provider, best)
+            provider = createProvider(prefs, c.provider, c.key, vision)
+            return provider.chat(system, msgs)
+        }
+    }
+
     private suspend fun call(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean): String {
-        var provider = createProvider(prefs, vision)
-        var rateTries = 0
-        var modelFixed = false
-        while (true) {
-            try {
-                return provider.chat(system, msgs)
-            } catch (e: IOException) {
-                val m = e.message.orEmpty()
-                if (m.contains("HTTP 429") && rateTries < 3) {
-                    rateTries++
-                    delay(waitMs(m).coerceIn(2000L, 25000L))
+        val cands = candidates(prefs)
+        if (cands.isEmpty()) throw IOException("API kalit kiritilmagan")
+        var lastErr: IOException? = null
+        for (round in 0..1) {
+            var soonest = Long.MAX_VALUE
+            for (c in cands) {
+                val until = cooldown[c.key] ?: 0L
+                if (until > System.currentTimeMillis()) {
+                    soonest = minOf(soonest, until)
                     continue
                 }
-                val modelProblem = m.contains("HTTP 404") ||
-                    m.contains("decommissioned", true) ||
-                    m.contains("model_not_found", true) ||
-                    m.contains("does not exist", true)
-                if (!modelProblem || modelFixed) throw e
-                modelFixed = true
-                val ids = provider.listModels()
-                val best = (if (vision) provider.pickVisionModel(ids) else provider.pickModel(ids))
-                    ?: throw IOException("Mos model topilmadi. Sozlamalarda modelni qo'lda yozing.")
-                if (vision) prefs.visionModel = best else prefs.model = best
-                provider = createProvider(prefs, vision)
+                try {
+                    return attempt(prefs, c, system, msgs, vision)
+                } catch (e: IOException) {
+                    lastErr = e
+                    val m = e.message.orEmpty()
+                    if (m.contains("HTTP 429")) {
+                        val u = System.currentTimeMillis() + waitMs(m).coerceIn(5000L, 60000L)
+                        cooldown[c.key] = u
+                        soonest = minOf(soonest, u)
+                    } else if (m.contains("HTTP 401") || m.contains("HTTP 403")) {
+                        cooldown[c.key] = System.currentTimeMillis() + 600_000L
+                    }
+                }
             }
+            if (round == 0 && soonest != Long.MAX_VALUE) {
+                delay((soonest - System.currentTimeMillis()).coerceIn(1000L, 20000L))
+            } else break
         }
+        throw lastErr ?: IOException("Barcha kalitlar limitda yoki yaroqsiz. Biroz kuting yoki yana kalit qo'shing.")
     }
 }
