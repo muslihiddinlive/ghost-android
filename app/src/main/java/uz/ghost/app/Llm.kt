@@ -2,6 +2,8 @@ package uz.ghost.app
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -25,7 +27,7 @@ object Http {
         headers.forEach { (k, v) -> rb.header(k, v) }
         client.newCall(rb.build()).execute().use { r ->
             val text = r.body?.string().orEmpty()
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}: ${text.take(160)}")
+            if (!r.isSuccessful) throw IOException("HTTP ${r.code}: ${text.take(220)}")
             return text
         }
     }
@@ -186,20 +188,55 @@ fun createProvider(p: Prefs, vision: Boolean = false): LlmProvider {
     }
 }
 
-/** Hamma AI chaqiruvlari shu yerdan o'tadi: model topilmasa o'zi tuzatadi, 429 bo'lsa kutib qayta uriniladi. */
+/**
+ * Hamma AI chaqiruvlari shu yerdan o'tadi:
+ * - bir vaqtda faqat bitta so'rov (arvoh fonda ishlayotganda ham chat limitga urilmaydi),
+ * - 429 (limit) bo'lsa, serverning "try again in ..." vaqtigacha kutib qayta uriniladi,
+ * - model topilmasa o'zi tuzatadi.
+ */
 object Ai {
-    suspend fun chat(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean = false): String {
+    private val lock = Mutex()
+    private var lastCall = 0L
+
+    suspend fun chat(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean = false): String =
+        lock.withLock {
+            val gap = System.currentTimeMillis() - lastCall
+            if (gap < 1200) delay(1200 - gap)
+            try {
+                call(prefs, system, msgs, vision)
+            } finally {
+                lastCall = System.currentTimeMillis()
+            }
+        }
+
+    private fun waitMs(msg: String): Long {
+        val i = msg.indexOf("try again in ")
+        if (i < 0) return 8000L
+        val t = msg.substring(i + 13).takeWhile { it.isLetterOrDigit() || it == '.' }
+        var total = 0.0
+        for (m in Regex("([0-9]+(?:[.][0-9]+)?)(ms|m|s)").findAll(t)) {
+            val v = m.groupValues[1].toDouble()
+            total += when (m.groupValues[2]) {
+                "ms" -> v
+                "m" -> v * 60000.0
+                else -> v * 1000.0
+            }
+        }
+        return if (total <= 0.0) 8000L else (total + 500.0).toLong()
+    }
+
+    private suspend fun call(prefs: Prefs, system: String, msgs: List<Msg>, vision: Boolean): String {
         var provider = createProvider(prefs, vision)
-        var rateRetried = false
+        var rateTries = 0
         var modelFixed = false
         while (true) {
             try {
                 return provider.chat(system, msgs)
             } catch (e: IOException) {
                 val m = e.message.orEmpty()
-                if (m.contains("HTTP 429") && !rateRetried) {
-                    rateRetried = true
-                    delay(6000)
+                if (m.contains("HTTP 429") && rateTries < 3) {
+                    rateTries++
+                    delay(waitMs(m).coerceIn(2000L, 25000L))
                     continue
                 }
                 val modelProblem = m.contains("HTTP 404") ||

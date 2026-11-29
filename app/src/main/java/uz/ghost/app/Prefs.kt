@@ -40,9 +40,22 @@ class Prefs(ctx: Context) {
     var autoTasks: Boolean
         get() = sp.getBoolean("autoTasks", true)
         set(v) = sp.edit().putBoolean("autoTasks", v).apply()
+    var contextWatch: Boolean   // foydalanuvchi nima qilayotganini ko'rib yordam berish
+        get() = sp.getBoolean("contextWatch", true)
+        set(v) = sp.edit().putBoolean("contextWatch", v).apply()
     var lastNotifiedBuild: Int
         get() = sp.getInt("lastNotifiedBuild", 0)
         set(v) = sp.edit().putInt("lastNotifiedBuild", v).apply()
+    var taskLog: String
+        get() = str("taskLog")
+        set(v) = put("taskLog", v)
+
+    fun recentTasks(): List<String> = taskLog.split('|').filter { it.isNotBlank() }
+
+    fun addTask(goal: String) {
+        val l = (recentTasks() + goal.replace('|', ' ').take(90)).takeLast(10)
+        taskLog = l.joinToString("|")
+    }
 
     fun effectiveModel(): String = model.ifBlank {
         when (provider) {

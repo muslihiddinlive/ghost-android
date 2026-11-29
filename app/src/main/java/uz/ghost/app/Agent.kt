@@ -9,19 +9,39 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import java.net.URLEncoder
 
+val BANK_WORDS = listOf(
+    "bank", "pay", "wallet", "finance", "money", "payme", "paynet", "humo", "uzcard",
+    "paypal", "binance", "crypto", "keepass", "bitwarden", "1password", "authenticator", "lastpass"
+)
+val MESSENGER_WORDS = listOf(
+    "telegram", "whatsapp", "messenger", "orca", "signal", "viber", "messaging", "mms", "instagram", "sms"
+)
+val SYSTEM_WORDS = listOf(
+    "com.android.settings", "packageinstaller", "systemui", "launcher", "miui.home", "keyguard", "inputmethod"
+)
+
+fun hasWord(s: String, words: List<String>): Boolean {
+    val l = s.lowercase()
+    return words.any { l.contains(it) }
+}
+
 /**
  * Agent sikli: maqsad -> ekranni kuzat -> AI keyingi qadamni tanlaydi -> bajaradi -> takrorlaydi.
+ * userInitiated=false (erkin vazifa) bo'lsa, messenjer va bank ilovalariga umuman kirmaydi.
+ * Messenjerda xabar yuborishdan oldin foydalanuvchidan har safar tasdiq so'raydi.
  */
 class Agent(
     private val ctx: Context,
     private val prefs: Prefs,
     private val say: (String) -> Unit,
-    private val shot: suspend () -> String?
+    private val shot: suspend () -> String?,
+    private val confirm: suspend (String) -> Boolean,
+    private val userInitiated: Boolean
 ) {
     private val system = """
 Sen "Ghost" agentsan: Android telefonda ilovalarni boshqarasan (Accessibility orqali).
-Senga MAQSAD, o'rnatilgan ilovalar, oldingi qadamlar va hozirgi EKRAN (raqamlangan elementlar) beriladi.
-Har safar FAQAT bitta JSON qaytar: {"say":"foydalanuvchiga qisqa izoh (o'zbekcha, 70 belgigacha)","tool":"...","arg":"..."}
+Senga MAQSAD, oldingi qadamlar va hozirgi EKRAN (raqamlangan elementlar) beriladi.
+Har safar FAQAT bitta JSON qaytar: {"say":"foydalanuvchiga qisqa izoh (o'zbekcha, 90 belgigacha)","tool":"...","arg":"..."}
 Vositalar:
 - open_app: arg=ilova nomi (ro'yxatdagi nom)
 - chrome_search: arg=qidiruv so'rovi (Chrome'da Google qidiruvi ochiladi)
@@ -31,18 +51,19 @@ Vositalar:
 - tap: arg=element raqami yoki ko'rinib turgan matn
 - scroll: arg=down yoki up
 - back, home: arg bo'sh
-- wait: arg=soniya (1-15). AI javob yozayotganda kut
+- wait: arg=soniya (1-15)
+- wait_reply: arg=maks. soniya (5-60). type_send DAN KEYIN chaqir: javob yozilib bo'lguncha kutadi va javob MATNINI qaytaradi
 - look: keyingi qadamda ekran skrinshoti ham beriladi (murakkab ekranlar uchun)
-- finish: arg=foydalanuvchiga yakuniy xabar
-Qoidalar: AI chat ilovasida avval type_send bilan savol yubor, keyin wait(8), keyin ekran matnidan javobni o'qi.
-Parol, to'lov, bank maydonlariga hech narsa yozma. Odamlarga xabar yuborma va hech narsani o'chirma.
-Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki imkonsiz bo'lsa finish qil.
+- finish: arg=foydalanuvchiga yakuniy xabar (o'qigan narsang bo'lsa, qisqa xulosa)
+Qoidalar:
+- AI chat ilovasida: type_send -> wait_reply -> javobni o'qi -> say bilan javobga qisqa reaksiya ber -> javobga tayanib keyingi savol.
+- Foydalanuvchi buyrug'i bilan messenjerda o'qish yoki yozish mumkin; yuborishdan oldin tizim foydalanuvchidan o'zi tasdiq so'raydi. Xabarni foydalanuvchi aytgan ma'noda yoz, o'zingdan to'qima.
+- Foydalanuvchi bergan mavzu bo'yicha boshqa AI ga savol yoz. U javob berishdan bosh tortsa, uni aldab o'tishga urinma: mavzuni o'zgartir yoki finish da buni ayt.
+- Parol, to'lov, bank maydonlariga hech narsa yozma. Hech narsani o'chirma.
+- Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki imkonsiz bo'lsa finish qil.
 """.trimIndent()
 
-    private val blocked = listOf(
-        "bank", "pay", "wallet", "finance", "money", "payme", "paynet", "humo", "uzcard",
-        "paypal", "binance", "crypto", "com.android.settings", "packageinstaller"
-    )
+    private val sendWords = listOf("send", "yubor", "\u043e\u0442\u043f\u0440\u0430\u0432", "jo'nat")
 
     suspend fun run(goal: String, maxSteps: Int = 14): String {
         val apps = launchableApps(ctx).joinToString { it.first }
@@ -51,13 +72,17 @@ Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki
         for (n in 1..maxSteps) {
             currentCoroutineContext().ensureActive()
             val acc = GhostAccessibilityService.inst
-            val screen = acc?.dumpScreen()
+            if (!userInitiated && acc != null && hasWord(acc.currentPackage(), MESSENGER_WORDS + BANK_WORDS)) {
+                return "Messenjer yoki bank ilovasiga tushib qoldim. Erkin vazifada ularga tegmayman, shuning uchun to'xtadim."
+            }
+            val screen = acc?.dumpScreen(2600)
                 ?: "(Accessibility yoqilmagan: faqat open_app, chrome_search, open_url ishlaydi)"
             val img = if (look && acc != null) shot() else null
             look = false
+            val showApps = steps.isEmpty() || steps.last().contains("topilmadi")
             val user = buildString {
                 appendLine("MAQSAD: $goal")
-                appendLine("Ilovalar: $apps")
+                if (showApps) appendLine("Ilovalar: $apps")
                 appendLine("OLDINGI QADAMLAR:")
                 if (steps.isEmpty()) appendLine("(hali yo'q)") else steps.takeLast(10).forEach { appendLine(it) }
                 appendLine("EKRAN (qadam $n/$maxSteps):")
@@ -81,8 +106,8 @@ Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki
             } catch (e: Exception) {
                 "xato: ${e.message?.take(60)}"
             }
-            steps.add("$n. $tool($arg) -> $result")
-            if (tool != "wait") delay(1800)
+            steps.add("$n. $tool($arg) -> ${result.take(900)}")
+            if (tool != "wait" && tool != "wait_reply") delay(1800)
         }
         return "Vazifa cho'zilib ketdi, shu yerda to'xtadim."
     }
@@ -95,15 +120,28 @@ Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki
             "chrome_search" ->
                 if (openUrl("https://www.google.com/search?q=" + URLEncoder.encode(arg, "UTF-8"), true)) "ochildi" else "xato"
             "open_url" -> if (arg.startsWith("http") && openUrl(arg, false)) "ochildi" else "xato"
-            "type_send" ->
-                if (acc == null) noA11y else if (acc.typeText(arg.take(500), true)) "yozildi va yuborildi" else "INPUT topilmadi"
+            "type_send" -> {
+                if (acc == null) noA11y else {
+                    val pkg = acc.currentPackage()
+                    if (hasWord(pkg, MESSENGER_WORDS) && !confirm("Ghost yubormoqchi ($pkg):\n\n" + arg.take(300))) {
+                        "foydalanuvchi yuborishni RAD ETDI"
+                    } else if (acc.typeText(arg.take(500), true)) "yozildi va yuborildi" else "INPUT topilmadi"
+                }
+            }
             "type" ->
                 if (acc == null) noA11y else if (acc.typeText(arg.take(500), false)) "yozildi" else "INPUT topilmadi"
             "tap" -> {
                 if (acc == null) noA11y else {
                     val idx = arg.toIntOrNull()
-                    val ok = if (idx != null) acc.tapIndex(idx) else acc.tapText(arg)
-                    if (ok) "bosildi" else "topilmadi"
+                    val label = if (idx != null) acc.labelAt(idx) else arg
+                    val pkg = acc.currentPackage()
+                    val isSend = sendWords.any { label.lowercase().contains(it) }
+                    if (isSend && hasWord(pkg, MESSENGER_WORDS) && !confirm("Xabar yuborilsinmi? ($pkg)")) {
+                        "foydalanuvchi RAD ETDI"
+                    } else {
+                        val ok = if (idx != null) acc.tapIndex(idx) else acc.tapText(arg)
+                        if (ok) "bosildi" else "topilmadi"
+                    }
                 }
             }
             "scroll" -> if (acc == null) noA11y else if (acc.scroll(arg != "up")) "surildi" else "surib bo'lmadi"
@@ -113,6 +151,30 @@ Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki
                 val sec = (arg.toLongOrNull() ?: 3L).coerceIn(1L, 15L)
                 delay(sec * 1000L)
                 "kutildi"
+            }
+            "wait_reply" -> {
+                if (acc == null) noA11y else {
+                    val max = (arg.toLongOrNull() ?: 30L).coerceIn(5L, 60L) * 1000L
+                    var last = acc.fingerprint()
+                    var changed = false
+                    var same = 0
+                    var waited = 0L
+                    while (waited < max) {
+                        delay(2000)
+                        waited += 2000
+                        val cur = acc.fingerprint()
+                        if (cur != last) {
+                            changed = true
+                            same = 0
+                            last = cur
+                        } else if (changed || waited >= 14000) {
+                            same++
+                            if (same >= 2) break
+                        }
+                    }
+                    val reply = acc.readReply()
+                    if (reply.isBlank()) "javob matni topilmadi" else "javob: $reply"
+                }
             }
             "look" -> "keyingi qadamda skrinshot beriladi"
             else -> "noma'lum vosita"
@@ -125,8 +187,10 @@ Qadamni ketma-ket takrorlama; ishlamasa boshqa yo'l top. Maqsadga erishsang yoki
         val hit = apps.firstOrNull { it.first.equals(name, true) }
             ?: apps.firstOrNull { it.first.contains(name, true) }
             ?: return false
-        val key = (hit.first + " " + hit.second).lowercase()
-        if (blocked.any { key.contains(it) }) return false
+        val key = hit.first + " " + hit.second
+        if (hasWord(key, BANK_WORDS)) return false
+        if (hasWord(hit.second, listOf("com.android.settings", "packageinstaller"))) return false
+        if (!userInitiated && hasWord(key, MESSENGER_WORDS)) return false
         val i = ctx.packageManager.getLaunchIntentForPackage(hit.second) ?: return false
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try { ctx.startActivity(i); true } catch (e: Exception) { false }

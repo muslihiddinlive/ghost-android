@@ -3,6 +3,7 @@ package uz.ghost.app
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
@@ -59,30 +60,73 @@ class GhostAccessibilityService : AccessibilityService() {
 
     fun currentPackage(): String = targetRoot()?.packageName?.toString() ?: ""
 
-    /** Ekranni matn ko'rinishida qaytaradi; muhim elementlar raqamlanadi. */
-    fun dumpScreen(maxChars: Int = 3500): String {
+    /**
+     * Ekranni matn ko'rinishida qaytaradi; muhim elementlar raqamlanadi.
+     * Uzun bo'lsa, boshidan bir qismi va OXIRGI qismi saqlanadi (chatlarda yangi xabarlar pastda).
+     */
+    fun dumpScreen(maxChars: Int = 2800): String {
         val root = targetRoot() ?: return "(ekran o'qilmadi)"
         val list = mutableListOf<AccessibilityNodeInfo>()
-        val sb = StringBuilder("Ilova: ").append(root.packageName).append('\n')
+        val lines = mutableListOf<String>()
         fun walk(n: AccessibilityNodeInfo?, depth: Int) {
-            if (n == null || sb.length > maxChars || depth > 40) return
+            if (n == null || list.size > 300 || depth > 40) return
             if (n.isVisibleToUser && !n.isPassword) {
-                val txt = (n.text ?: n.contentDescription)?.toString()?.replace('\n', ' ')?.take(160)
+                val txt = (n.text ?: n.contentDescription)?.toString()?.replace('\n', ' ')?.take(500)
                 val interesting = n.isClickable || n.isEditable || n.isScrollable || !txt.isNullOrBlank()
                 if (interesting) {
+                    val sb = StringBuilder()
                     sb.append('[').append(list.size).append("] ")
                     list.add(n)
                     if (n.isEditable) sb.append("INPUT ") else if (n.isClickable) sb.append("BTN ")
                     if (n.isScrollable) sb.append("SCROLL ")
                     if (!txt.isNullOrBlank()) sb.append(txt)
-                    sb.append('\n')
+                    lines.add(sb.toString())
                 }
             }
             for (i in 0 until n.childCount) walk(n.getChild(i), depth + 1)
         }
         walk(root, 0)
         nodes = list
-        return sb.toString()
+        var body = lines.joinToString("\n")
+        if (body.length > maxChars) {
+            val keepHead = maxChars / 4
+            body = body.take(keepHead) + "\n...\n" + body.takeLast(maxChars - keepHead)
+        }
+        return "Ilova: " + root.packageName + "\n" + body
+    }
+
+    /** Ekran o'zgarganini bilish uchun (AI javobi yozilib bo'lganini kutishda). */
+    fun fingerprint(): Int = dumpScreen(100000).hashCode()
+
+    fun labelAt(i: Int): String {
+        val n = nodes.getOrNull(i) ?: return ""
+        return (n.text ?: n.contentDescription)?.toString() ?: ""
+    }
+
+    /** Ekrandagi eng pastki (eng yangi) matnlar: odatda AI javobi yoki oxirgi xabarlar. */
+    fun readReply(maxChars: Int = 1800): String {
+        val root = targetRoot() ?: return ""
+        val items = mutableListOf<Pair<Int, String>>()
+        fun walk(n: AccessibilityNodeInfo?, d: Int) {
+            if (n == null || d > 40) return
+            if (n.isVisibleToUser && !n.isPassword && !n.isEditable && n.childCount == 0) {
+                val t = (n.text ?: n.contentDescription)?.toString()?.trim()
+                if (!t.isNullOrEmpty() && !(n.isClickable && t.length < 15)) {
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    items.add(Pair(r.top, t))
+                }
+            }
+            for (i in 0 until n.childCount) walk(n.getChild(i), d + 1)
+        }
+        walk(root, 0)
+        items.sortBy { it.first }
+        val sb = StringBuilder()
+        for (p in items.asReversed()) {
+            if (sb.length + p.second.length > maxChars) break
+            sb.insert(0, p.second + " ")
+        }
+        return sb.toString().trim()
     }
 
     private fun clickNode(n: AccessibilityNodeInfo): Boolean {

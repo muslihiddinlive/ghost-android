@@ -66,6 +66,7 @@ private fun SettingsScreen(tick: Int) {
     var baseUrl by remember { mutableStateOf(prefs.baseUrl) }
     var interval by remember { mutableFloatStateOf(prefs.interval.toFloat()) }
     var autoTasks by remember { mutableStateOf(prefs.autoTasks) }
+    var ctxWatch by remember { mutableStateOf(prefs.contextWatch) }
     var saved by remember { mutableStateOf(false) }
 
     var poll by remember { mutableIntStateOf(0) }
@@ -104,6 +105,7 @@ private fun SettingsScreen(tick: Int) {
         prefs.baseUrl = baseUrl
         prefs.interval = interval.toInt()
         prefs.autoTasks = autoTasks
+        prefs.contextWatch = ctxWatch
         saved = true
     }
 
@@ -215,6 +217,10 @@ private fun SettingsScreen(tick: Int) {
             Text("Erkin vazifalar (o'zi ilovalarga kiradi)", modifier = Modifier.weight(1f))
             Switch(checked = autoTasks, onCheckedChange = { autoTasks = it; saved = false })
         }
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Text("Kontekstni kuzatish: nima qilayotganingizni ko'rib yordam beradi (ekran matni AI ga yuboriladi; bank, messenjer, sozlamalar o'qilmaydi)", modifier = Modifier.weight(1f))
+            Switch(checked = ctxWatch, onCheckedChange = { ctxWatch = it; saved = false })
+        }
         Button(onClick = { save() }, modifier = Modifier.fillMaxWidth()) {
             Text(if (saved) "Saqlandi" else "Saqlash")
         }
@@ -231,7 +237,6 @@ private fun SettingsScreen(tick: Int) {
             modifier = Modifier.fillMaxWidth()
         ) { Text(if (overlayOk) "Ekran ustida ko'rsatish: berilgan" else "Ekran ustida ko'rsatishga ruxsat") }
 
-        // Maxsus imkoniyatlar: 3 holat
         val a11yLabel = when {
             a11yOk -> "Maxsus imkoniyatlar: ISHLAYAPTI"
             a11yEnabled -> "Maxsus imkoniyatlar: yoqilgan, lekin ULANMAGAN"

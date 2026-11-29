@@ -32,6 +32,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.random.Random
@@ -76,6 +78,7 @@ class GhostOverlayService : Service() {
     private var bubbleShown = false
     private var thinking = false
     private var lastAutoTask = 0L
+    private var lastCtxHash = 0
     private val history = ArrayDeque<String>()
 
     // jonli yordamchi (chat) holati
@@ -175,7 +178,7 @@ class GhostOverlayService : Service() {
             setTextColor(0xFF1B1F3B.toInt())
             textSize = 13f
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            maxWidth = dp(230)
+            maxWidth = dp(250)
             background = GradientDrawable().apply {
                 setColor(0xF5FFFFFF.toInt())
                 cornerRadius = dp(14).toFloat()
@@ -229,7 +232,7 @@ class GhostOverlayService : Service() {
     }
 
     private fun say(text: String, ms: Long = 7000) {
-        if (chatView != null) return
+        if (chatView != null || text.isBlank()) return
         bubble.text = text
         if (!bubbleShown) {
             blp.x = 0; blp.y = 0
@@ -297,19 +300,25 @@ class GhostOverlayService : Service() {
     }
 
     // ---------- AI qarorlari ----------
-    private fun perform(d: Decision) {
+    private fun perform(d: Decision, hasCtx: Boolean) {
+        val ms = (6000L + d.thought.length * 60L).coerceAtMost(14000L)
+        if (hasCtx) {
+            // foydalanuvchining ishiga aralashmaymiz: faqat maslahat beramiz, joyidan qimirlamaymiz
+            say(d.thought, ms)
+            return
+        }
         when (d.action) {
-            "sleep" -> { say(d.thought); setMood(GhostView.Mood.SLEEP, 25_000) }
-            "dance" -> { say(d.thought); setMood(GhostView.Mood.DANCE, 7_000) }
+            "sleep" -> { say(d.thought, ms); setMood(GhostView.Mood.SLEEP, 25_000) }
+            "dance" -> { say(d.thought, ms); setMood(GhostView.Mood.DANCE, 7_000) }
             "peek" -> {
-                say(d.thought)
+                say(d.thought, ms)
                 moveTo(
                     if (Random.nextBoolean()) -gw / 3 else sw - gw * 2 / 3,
                     Random.nextInt(dp(120), maxOf(dp(121), sh - gh - dp(160)))
                 )
             }
             "task" -> {
-                say(d.thought)
+                say(d.thought, ms)
                 val allowed = prefs.autoTasks && unlocked() &&
                     System.currentTimeMillis() - lastAutoTask > 12 * 60_000L && d.arg.isNotBlank()
                 if (allowed) {
@@ -317,12 +326,17 @@ class GhostOverlayService : Service() {
                     scope.launch { delay(2500); startTask(d.arg) }
                 } else wander()
             }
-            else -> { say(d.thought); wander() }
+            else -> { say(d.thought, ms); wander() }
         }
     }
 
     private fun screenOn() = (getSystemService(Context.POWER_SERVICE) as PowerManager).isInteractive
     private fun unlocked() = !(getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked
+
+    /** Kontekst yordamchisi faqat oddiy ilovalarda ishlaydi: bank, messenjer, sozlamalar, bosh ekranda emas. */
+    private fun contextAllowed(pkg: String): Boolean =
+        pkg.isNotBlank() && pkg != packageName &&
+            !hasWord(pkg, BANK_WORDS) && !hasWord(pkg, MESSENGER_WORDS) && !hasWord(pkg, SYSTEM_WORDS)
 
     private fun startLoops() {
         // Arzon, AI'siz "jonli" yurish
@@ -330,7 +344,7 @@ class GhostOverlayService : Service() {
             while (isActive) {
                 delay(Random.nextLong(7000, 15000))
                 if (!sleeping && ghost.mood == GhostView.Mood.IDLE && moveAnim?.isRunning != true &&
-                    taskJob?.isActive != true && chatView == null) wander()
+                    taskJob?.isActive != true && chatView == null && !contextBusy) wander()
             }
         }
         // AI qarorlari
@@ -353,6 +367,8 @@ class GhostOverlayService : Service() {
         }
     }
 
+    private var contextBusy = false
+
     /** Ilk ishga tushish: AI ilovalardan biriga kirib, ensasini qotirish. true = bu safar think() kerak emas. */
     private fun maybeFirstMission(): Boolean {
         if (prefs.firstRunDone || prefs.apiKey.isBlank()) return false
@@ -373,32 +389,58 @@ class GhostOverlayService : Service() {
                 say("API kalit kiritilmagan. Ilovada sozlang")
                 return
             }
-            val d = brain.decide(history)
-            history.addLast(d.thought)
-            if (history.size > 12) history.removeFirst()
-            perform(d)
+            // Foydalanuvchi hozir nima qilayotganini ko'rish (faqat ruxsat etilgan ilovalarda)
+            var app: String? = null
+            var screen: String? = null
+            val acc = GhostAccessibilityService.inst
+            if (prefs.contextWatch && acc != null && unlocked()) {
+                val pkg = acc.currentPackage()
+                if (contextAllowed(pkg)) {
+                    val t = acc.dumpScreen(1800)
+                    val h = t.hashCode()
+                    if (h != lastCtxHash) {
+                        lastCtxHash = h
+                        app = launchableApps(this).firstOrNull { it.second == pkg }?.first ?: pkg
+                        screen = t
+                    }
+                }
+            }
+            contextBusy = screen != null
+            val d = brain.decide(history, prefs.recentTasks(), app, screen)
+            if (d.thought.isNotBlank()) {
+                history.addLast(d.thought)
+                if (history.size > 12) history.removeFirst()
+            }
+            perform(d, screen != null)
         } catch (e: Exception) {
-            say("Miyam ishlamadi: ${e.message?.take(70)}", 6000)
+            say("Miyam ishlamadi: ${e.message?.take(120)}", 7000)
         } finally {
             thinking = false
         }
     }
 
     // ---------- Vazifalar (agent) ----------
-    private fun startTask(goal: String, steps: Int = 14) {
+    private fun startTask(goal: String, steps: Int = 14, user: Boolean = false) {
         if (taskJob?.isActive == true) { say("Hozir boshqa ish bilan bandman", 3000); return }
         closeChat()
         moveTo(sw - gw, dp(48))
+        prefs.addTask(goal)
         taskJob = scope.launch {
             say("Boshladim: " + goal.take(70), 4000)
             val result = try {
-                Agent(applicationContext, prefs, { t -> say(t, 5000) }, { screenshotClean() }).run(goal, steps)
+                Agent(
+                    applicationContext, prefs,
+                    { t -> say(t, 6000) },
+                    { screenshotClean() },
+                    { q -> confirmUi(q) },
+                    user
+                ).run(goal, steps)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                "Xato: " + e.message?.take(80)
+                "Xato: " + e.message?.take(120)
             }
-            say(result, 10000)
+            say(result, 12000)
             chatMsgs.add(Msg("assistant", "[Vazifa natijasi] $result"))
         }
     }
@@ -407,6 +449,59 @@ class GhostOverlayService : Service() {
         if (taskJob?.isActive == true) {
             taskJob?.cancel()
             say("To'xtatdim", 3000)
+        }
+    }
+
+    /** Xabar yuborishdan oldin foydalanuvchidan tasdiq so'raydi (Ha / Yo'q). */
+    private suspend fun confirmUi(text: String): Boolean {
+        val done = CompletableDeferred<Boolean>()
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(16), dp(14), dp(16), dp(12))
+        box.background = GradientDrawable().apply {
+            setColor(0xF51A1D2E.toInt())
+            cornerRadius = dp(18).toFloat()
+        }
+        val msg = TextView(this)
+        msg.text = text
+        msg.setTextColor(Color.WHITE)
+        msg.textSize = 14f
+        box.addView(msg)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.END
+        fun btn(label: String, color: Int, value: Boolean): TextView {
+            val b = TextView(this)
+            b.text = label
+            b.setTextColor(Color.WHITE)
+            b.textSize = 15f
+            b.setPadding(dp(16), dp(10), dp(16), dp(10))
+            b.background = GradientDrawable().apply {
+                setColor(color)
+                cornerRadius = dp(12).toFloat()
+            }
+            b.setOnClickListener { done.complete(value) }
+            val p = LinearLayout.LayoutParams(WRAP, WRAP)
+            p.leftMargin = dp(10)
+            p.topMargin = dp(12)
+            row.addView(b, p)
+            return b
+        }
+        btn("Yo'q", 0xFF8A3B3B.toInt(), false)
+        btn("Ha, yubor", 0xFF2F7D4F.toInt(), true)
+        box.addView(row)
+        val p = WindowManager.LayoutParams(
+            sw - dp(40), WRAP,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        )
+        p.gravity = Gravity.CENTER
+        wm.addView(box, p)
+        try {
+            return withTimeoutOrNull(60_000L) { done.await() } ?: false
+        } finally {
+            runCatching { wm.removeView(box) }
         }
     }
 
@@ -568,11 +663,11 @@ class GhostOverlayService : Service() {
                 val screen = acc?.dumpScreen(3000)
                 val shot = if (eyeOn && acc != null) screenshotClean() else null
                 val r = brain.chat(chatMsgs.takeLast(12), screen, shot)
-                tv.text = r.reply
+                tv.text = if (r.note.isNotEmpty()) r.reply + "\n\n(" + r.note + ")" else r.reply
                 chatMsgs.add(Msg("assistant", r.reply))
-                if (r.task.isNotBlank()) startTask(r.task)
+                if (r.task.isNotBlank()) startTask(r.task, 18, true)
             } catch (e: Exception) {
-                tv.text = "Xato: " + e.message?.take(100)
+                tv.text = "Xato: " + e.message?.take(220)
             } finally {
                 chatBusy = false
             }

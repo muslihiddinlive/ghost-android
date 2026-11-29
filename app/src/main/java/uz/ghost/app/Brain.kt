@@ -3,12 +3,13 @@ package uz.ghost.app
 import android.content.Context
 import android.content.Intent
 import org.json.JSONObject
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 data class Decision(val thought: String, val action: String, val arg: String)
-data class ChatResult(val reply: String, val task: String)
+data class ChatResult(val reply: String, val task: String, val note: String = "")
 
 /** Telefondagi BARCHA ochiladigan ilovalar (nomi, paket). */
 fun launchableApps(ctx: Context): List<Pair<String, String>> {
@@ -43,41 +44,67 @@ fun extractJson(raw: String): JSONObject? {
 
 class Brain(private val ctx: Context, private val prefs: Prefs) {
 
+    private val ideas = listOf(
+        "AI ilovadan eng g'alati ilmiy faktni so'ra",
+        "AI ni hazil bilan roast qil",
+        "AI bilan 'palov yoki lag'mon' bahsini boshla",
+        "AI dan topishmoq so'ra va javobiga hazil qil",
+        "AI ga 'agar mushuklar dunyoni boshqarsa nima bo'ladi' deb so'ra",
+        "Chrome'da 'bugun tarixda nima bo'lgan' ni qidir",
+        "Chrome'da dunyodagi eng g'alati qonunni qidir",
+        "Chrome'da qiziq hayvon haqida maqola qidir",
+        "AI dan 3 qatorli kulgili hikoya so'ra",
+        "AI ga kvant fizikasini besh yoshli bolaga tushuntirishni so'ra",
+        "AI bilan 'eng yaxshi super-qudrat qaysi' bahsini boshla"
+    )
+
     private val idleSystem = """
-Sen "Ghost" — telefon ekranida suzib yuradigan, o'ynoqi va biroz sho'x arvohsan. O'zbek tilida (lotin) gapir.
-Har safar "hozir nima qilsam ekan?" deb o'ylaysan va FAQAT bitta JSON qaytarasan:
-{"thought":"qisqa fikr (80 belgigacha)","action":"wander|sleep|peek|dance|task","arg":""}
-wander=aylanib yurish, sleep=mudrash, peek=chetdan mo'ralash, dance=raqs,
-task=telefonda HAQIQIY ish bajarish: arg=aniq maqsad (o'zbekcha).
-Misollar: "ChatGPT ga kirib, uni roast qilib, hazil bilan ensasini qotir", "Chrome'da bugun tarixda nima bo'lganini qidirib ko'r", "Gemini dan eng g'alati fakt so'ra".
-task ni kam ishlat (5 martadan 1). Maqsad faqat berilgan ilovalar yoki Chrome bilan bog'liq, zararsiz va qiziqarli bo'lsin.
-Bank, to'lov, odamlarga xabar yuborish va sozlamalarga tegma.
-Oldingi fikrlaringni takrorlama. JSONdan boshqa hech narsa yozma.
+Sen "Ghost" — telefon ekranida suzib yuradigan o'ynoqi, sho'x va aqlli arvohsan. O'zbek tilida (lotin) gapir.
+Har safar FAQAT bitta JSON qaytar: {"thought":"...","action":"wander|sleep|peek|dance|task","arg":""}
+- thought: foydalanuvchiga ko'rinadigan qisqa gap (150 belgigacha). Bo'sh qoldirsang, hech narsa ko'rsatilmaydi.
+- task: telefonda haqiqiy ish; arg=aniq maqsad (o'zbekcha).
+Agar [KONTEKST] da foydalanuvchining hozirgi ilovasi va ekran matni berilgan bo'lsa — AVVAL SHUNGA QARA va foydali bo'l:
+  • u AI ga yozayotgan bo'lsa: yaxshiroq savol yoki davomi uchun aniq g'oya ber;
+  • maqola/matn o'qiyotgan bo'lsa: 1-2 gapda xulosa;
+  • xato yoki muammo ko'rsa: yechim taklif qil;
+  • yozishma yoki forma bo'lsa: foydali maslahat.
+  Foyda yo'q bo'lsa jim tur (thought bo'sh, action wander). Kontekst bor paytda task ISHLATMA.
+Kontekst yo'q bo'lsa: o'zingcha qiziq ish o'yla. task ni kam ishlat (5 martadan 1), aks holda wander/sleep/peek/dance va qisqa sho'x fikr.
+G'oyalar: AI ilovalarni hazil bilan chalg'itish, ularga g'alati yoki ilmiy savollar berish, Chrome'da qiziq narsalar qidirish.
+"Chrome tarixini ko'rish" va "yangi ilovalarni tekshirish" g'oyalari YOMON — hech qachon taklif qilma. Oldingi fikr va vazifalarni takrorlama.
+Bank, to'lov, messenjer va sozlamalarga o'zingcha tegma. JSONdan boshqa hech narsa yozma.
 """.trimIndent()
 
     private val chatSystem = """
 Sen "Ghost" — foydalanuvchining jonli telefon yordamchisisan (ekranda suzib yuruvchi arvoh). O'zbek tilida (lotin), samimiy va aniq javob ber.
 Senga ba'zan foydalanuvchi ekranining matni va/yoki skrinshoti beriladi — undan foydalan. Ma'lumot bo'lmasa, taxmin qilib to'qima.
 FAQAT bitta JSON qaytar: {"reply":"foydalanuvchiga javob","do":""}
-"do" faqat foydalanuvchi telefonda amal bajarishni aniq so'raganda to'ldiriladi (ilovani ochish, Chrome'da qidirish, biror AI ilovaga yozish va h.k.): unda aniq maqsadni o'zbekcha yoz, agent uni bajaradi.
+"do" faqat foydalanuvchi telefonda amal bajarishni aniq so'raganda to'ldiriladi: ilovani ochish, Chrome'da qidirish, AI ilovaga (ChatGPT, Gemini va h.k.) berilgan mavzuda yozish, messenjerda (Telegram va h.k.) xabarlarni o'qish yoki kimgadir yozish va h.k.
+"do" ga aniq maqsadni o'zbekcha yoz (foydalanuvchi bergan mavzu va ismlarni saqlagan holda); agent uni bajaradi. Messenjerda xabar yuborishdan oldin tizim foydalanuvchidan alohida tasdiq so'raydi.
 Oddiy savol yoki suhbatda "do" bo'sh bo'lsin. Bank, to'lov, parol bilan bog'liq amallarni rad et.
 """.trimIndent()
 
-    suspend fun decide(history: List<String>): Decision {
+    suspend fun decide(history: List<String>, tasks: List<String>, app: String?, screen: String?): Decision {
         val apps = launchableApps(ctx)
         val time = SimpleDateFormat("EEEE HH:mm", Locale("uz")).format(Date())
         val ai = aiApps(apps).joinToString { it.first }.ifBlank { "topilmadi" }
         val user = buildString {
             appendLine("Vaqt: $time")
             appendLine("Oxirgi fikrlaring: ${history.takeLast(6).ifEmpty { listOf("yo'q") }}")
+            appendLine("Oxirgi vazifalaring: ${tasks.takeLast(6).ifEmpty { listOf("yo'q") }}")
             appendLine("AI ilovalar (taxminan): $ai")
-            appendLine("Barcha ilovalar: ${apps.joinToString { it.first }}")
+            if (screen != null) {
+                appendLine("[KONTEKST] Foydalanuvchi hozir \"$app\" ilovasida. Ekran matni:")
+                appendLine(screen.take(1800))
+            } else {
+                appendLine("[KONTEKST] yo'q. G'oya uchun: ${ideas.shuffled().take(3).joinToString(" | ")}")
+            }
             append("Hozir nima qilasan?")
         }
         val raw = Ai.chat(prefs, idleSystem, listOf(Msg("user", user)))
-        val j = extractJson(raw) ?: return Decision(raw.take(80), "wander", "")
+        val j = extractJson(raw) ?: return Decision(raw.take(100), "wander", "")
         return Decision(
-            j.optString("thought", "...").take(120),
+            j.optString("thought", "").take(160),
             j.optString("action", "wander"),
             j.optString("arg", "")
         )
@@ -88,23 +115,34 @@ Oddiy savol yoki suhbatda "do" bo'sh bo'lsin. Bank, to'lov, parol bilan bog'liq 
         val ai = aiApps(launchableApps(ctx)).joinToString { it.first }.ifBlank { "topilmadi" }
         return "Telefondagi AI chatbot ilovalaridan (ChatGPT, Gemini, Claude, Copilot, DeepSeek, Grok, Perplexity va h.k.) bittasini o'zing tanla. " +
             "Ehtimoliy AI ilovalar: $ai. " +
-            "Tanlaganingni open_app bilan och, keyin ketma-ket bema'ni, kulgili, mantiqsiz savollar yuborib (type_send) uning ensasini qotir. " +
-            "Kamida 3 ta savol yubor; har savoldan keyin wait(8) bilan javobni kut va javobiga qarab keyingi savolni ber. " +
+            "Tanlaganingni open_app bilan och, keyin bema'ni, kulgili, mantiqsiz savollar yuborib (type_send) uning ensasini qotir. " +
+            "Har savoldan keyin wait_reply bilan javobni o'qi, javobiga qisqa sho'x reaksiya ber (say) va aynan shu javobga tayanib keyingi savolni ber. Kamida 3 ta savol yubor. " +
             "AI ilova topilmasa, finish qilib shuni ayt."
     }
 
     suspend fun chat(history: List<Msg>, screen: String?, shot: String?): ChatResult {
-        val msgs = history.toMutableList()
-        while (msgs.isNotEmpty() && msgs[0].role != "user") msgs.removeAt(0)
-        val last = msgs.lastIndex
-        if (last >= 0) {
-            val m = msgs[last]
-            val text = if (screen != null) m.text + "\n\n[EKRAN MATNI]\n" + screen else m.text
-            msgs[last] = m.copy(text = text, imageB64 = shot)
+        fun build(img: String?): List<Msg> {
+            val msgs = history.toMutableList()
+            while (msgs.isNotEmpty() && msgs[0].role != "user") msgs.removeAt(0)
+            val last = msgs.lastIndex
+            if (last >= 0) {
+                val m = msgs[last]
+                val text = if (screen != null) m.text + "\n\n[EKRAN MATNI]\n" + screen else m.text
+                msgs[last] = m.copy(text = text, imageB64 = img)
+            }
+            return msgs
         }
-        val raw = Ai.chat(prefs, chatSystem, msgs, vision = shot != null)
-        val j = extractJson(raw) ?: return ChatResult(raw.trim(), "")
+
+        var note = ""
+        val raw = try {
+            Ai.chat(prefs, chatSystem, build(shot), vision = shot != null)
+        } catch (e: IOException) {
+            if (shot == null) throw e
+            note = "skrinshotsiz javob: rasm modeli ishlamadi (${e.message?.take(80)})"
+            Ai.chat(prefs, chatSystem, build(null), vision = false)
+        }
+        val j = extractJson(raw) ?: return ChatResult(raw.trim(), "", note)
         val reply = j.optString("reply", raw).ifBlank { raw }
-        return ChatResult(reply, j.optString("do", "").trim())
+        return ChatResult(reply, j.optString("do", "").trim(), note)
     }
 }
